@@ -1337,6 +1337,21 @@
 
 .settings-page .storage-summary { gap: 10px; }
 
+.settings-storage-snapshot-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.settings-storage-snapshot-heading .chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  font-size: 11px;
+}
+
 .settings-page .storage-summary-item {
   min-width: 150px;
   padding: 13px 15px;

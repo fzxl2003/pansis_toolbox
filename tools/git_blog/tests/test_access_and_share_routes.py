@@ -19,7 +19,7 @@ def _app() -> FastAPI:
 
 def _published_blog(owner: User) -> dict:
     blog = service.create_blog({"slug": "route-notes", "repoUrl": "https://github.com/acme/docs"}, owner)
-    with service._conn() as conn:
+    with service._blog_conn(blog["id"]) as conn:
         conn.execute("UPDATE git_blog_blogs SET current_commit=? WHERE id=?", ("a" * 40, blog["id"]))
         conn.execute(
             "INSERT INTO git_blog_articles(blog_id,slug,source_path,title,summary,author,published_at,updated_at,tags_json,html,plain_text) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -31,7 +31,6 @@ def _published_blog(owner: User) -> dict:
 
 def test_private_blog_gate_password_and_private_feeds(monkeypatch, tmp_path) -> None:
     owner = User(id="route-owner", username="writer", display_name="Writer")
-    monkeypatch.setattr(service, "_root", lambda: tmp_path)
     monkeypatch.setattr(service, "list_users", lambda: [owner])
     monkeypatch.setattr(service, "can_access_tool", lambda _tool_id, _user: True)
     monkeypatch.setattr(public, "get_optional_user", lambda _request: None)
@@ -63,7 +62,6 @@ def test_private_blog_gate_password_and_private_feeds(monkeypatch, tmp_path) -> 
 
 def test_share_routes_apply_document_and_full_private_rules(monkeypatch, tmp_path) -> None:
     owner = User(id="route-owner", username="writer", display_name="Writer")
-    monkeypatch.setattr(service, "_root", lambda: tmp_path)
     monkeypatch.setattr(service, "list_users", lambda: [owner])
     monkeypatch.setattr(service, "can_access_tool", lambda _tool_id, _user: True)
     monkeypatch.setattr(public, "get_optional_user", lambda request: owner if request.headers.get("x-blog-owner") else None)
@@ -101,7 +99,6 @@ def test_share_routes_apply_document_and_full_private_rules(monkeypatch, tmp_pat
 
 def test_public_blog_share_needs_no_authorization(monkeypatch, tmp_path) -> None:
     owner = User(id="route-owner", username="writer", display_name="Writer")
-    monkeypatch.setattr(service, "_root", lambda: tmp_path)
     monkeypatch.setattr(service, "list_users", lambda: [owner])
     monkeypatch.setattr(service, "can_access_tool", lambda _tool_id, _user: True)
     monkeypatch.setattr(public, "get_optional_user", lambda _request: None)
@@ -122,7 +119,6 @@ def test_public_blog_share_needs_no_authorization(monkeypatch, tmp_path) -> None
 
 def test_public_anonymous_share_button_authenticates_before_opening_share(monkeypatch, tmp_path) -> None:
     owner = User(id="route-owner", username="writer", display_name="Writer")
-    monkeypatch.setattr(service, "_root", lambda: tmp_path)
     monkeypatch.setattr(service, "list_users", lambda: [owner])
     monkeypatch.setattr(service, "can_access_tool", lambda _tool_id, _user: True)
     monkeypatch.setattr(public, "get_optional_user", lambda _request: None)
@@ -156,7 +152,6 @@ def test_public_anonymous_share_button_authenticates_before_opening_share(monkey
 def test_public_blog_hides_share_for_authenticated_user_without_permission(monkeypatch, tmp_path) -> None:
     owner = User(id="route-owner", username="writer", display_name="Writer")
     reader = User(id="route-reader", username="reader", display_name="Reader")
-    monkeypatch.setattr(service, "_root", lambda: tmp_path)
     monkeypatch.setattr(service, "list_users", lambda: [owner, reader])
     monkeypatch.setattr(service, "can_access_tool", lambda _tool_id, _user: True)
     monkeypatch.setattr(public, "get_optional_user", lambda _request: reader)

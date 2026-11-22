@@ -28,6 +28,7 @@ from backend.app.services.auth_service import User, hash_password, hash_token, l
 from backend.app.services import github_key_service
 from backend.app.services import proxy_service
 from backend.app.services.tool_access_service import can_access_tool
+from tools.git_blog.backend import storage
 
 TOOL_ID = "git_blog"
 MAX_BLOGS_PER_USER = 10
@@ -49,126 +50,13 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _root() -> Path:
-    path = get_settings().storage_dir / "data" / "tools" / TOOL_ID
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+def _conn(user_id: str):
+    return storage.connection(user_id)
 
 
-def _db_path() -> Path:
-    return _root() / "data.db"
+def _blog_conn(blog_id: str):
+    return _conn(storage.find_owner("git_blog_blogs", "id", blog_id))
 
-
-def _conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(_db_path())
-    conn.row_factory = sqlite3.Row
-    _init(conn)
-    return conn
-
-
-def _init(conn: sqlite3.Connection) -> None:
-    conn.executescript("""
-      CREATE TABLE IF NOT EXISTS git_blog_blogs (
-        id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL, name TEXT NOT NULL,
-        slug TEXT NOT NULL UNIQUE, repo_url TEXT NOT NULL, branch TEXT NOT NULL,
-        content_root TEXT NOT NULL DEFAULT '', sync_interval_minutes INTEGER NOT NULL,
-        config_json TEXT NOT NULL DEFAULT '{}', effective_config_json TEXT NOT NULL DEFAULT '{}', token_encrypted TEXT NOT NULL DEFAULT '', github_key_id TEXT NOT NULL DEFAULT '',
-        enabled INTEGER NOT NULL DEFAULT 1, auto_sync_enabled INTEGER NOT NULL DEFAULT 1,
-        visibility TEXT NOT NULL DEFAULT 'public', share_enabled INTEGER NOT NULL DEFAULT 0,
-        everyone_can_share INTEGER NOT NULL DEFAULT 1,
-        current_commit TEXT NOT NULL DEFAULT '',
-        render_fingerprint TEXT NOT NULL DEFAULT '',
-        sync_status TEXT NOT NULL DEFAULT 'pending', last_error TEXT NOT NULL DEFAULT '',
-        last_success_at TEXT, last_attempt_at TEXT, next_sync_at TEXT NOT NULL,
-        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS git_blog_articles (
-        blog_id TEXT NOT NULL, slug TEXT NOT NULL, source_path TEXT NOT NULL,
-        title TEXT NOT NULL, summary TEXT NOT NULL, author TEXT NOT NULL,
-        published_at TEXT NOT NULL, updated_at TEXT NOT NULL, tags_json TEXT NOT NULL,
-        cover_path TEXT NOT NULL DEFAULT '', html TEXT NOT NULL, plain_text TEXT NOT NULL,
-        PRIMARY KEY(blog_id, slug), UNIQUE(blog_id, source_path)
-      );
-      CREATE TABLE IF NOT EXISTS git_blog_assets (
-        blog_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(blog_id, path)
-      );
-      CREATE TABLE IF NOT EXISTS git_blog_runs (
-        id TEXT PRIMARY KEY, blog_id TEXT NOT NULL, status TEXT NOT NULL, commit_hash TEXT NOT NULL DEFAULT '',
-        message TEXT NOT NULL DEFAULT '', warnings_json TEXT NOT NULL DEFAULT '[]', started_at TEXT NOT NULL, finished_at TEXT
-      );
-      CREATE TABLE IF NOT EXISTS git_blog_snapshots (
-        blog_id TEXT NOT NULL, commit_hash TEXT NOT NULL, created_at TEXT NOT NULL,
-        PRIMARY KEY(blog_id, commit_hash)
-      );
-      CREATE TABLE IF NOT EXISTS git_blog_themes (
-        id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL, name TEXT NOT NULL,
-        filename TEXT NOT NULL, css BLOB NOT NULL, created_at TEXT NOT NULL,
-        UNIQUE(owner_user_id, name)
-      );
-      CREATE TABLE IF NOT EXISTS git_blog_access_logs (
-        id TEXT PRIMARY KEY, blog_id TEXT NOT NULL, requested_at TEXT NOT NULL,
-        path TEXT NOT NULL, method TEXT NOT NULL, status_code INTEGER NOT NULL,
-        article_slug TEXT NOT NULL DEFAULT '', remote_address TEXT NOT NULL DEFAULT '',
-        user_agent TEXT NOT NULL DEFAULT '', referrer TEXT NOT NULL DEFAULT ''
-      );
-      CREATE TABLE IF NOT EXISTS git_blog_access_users (
-        blog_id TEXT NOT NULL, user_id TEXT NOT NULL, can_share INTEGER NOT NULL DEFAULT 0,
-        granted_at TEXT NOT NULL, PRIMARY KEY(blog_id, user_id)
-      );
-      CREATE TABLE IF NOT EXISTS git_blog_access_passwords (
-        id TEXT PRIMARY KEY, blog_id TEXT NOT NULL, label TEXT NOT NULL,
-        password_hash TEXT NOT NULL, password_salt TEXT NOT NULL,
-        can_share INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS git_blog_access_sessions (
-        blog_id TEXT NOT NULL, visitor_hash TEXT NOT NULL, password_id TEXT NOT NULL,
-        expires_at TEXT NOT NULL, created_at TEXT NOT NULL,
-        PRIMARY KEY(blog_id, visitor_hash)
-      );
-      CREATE TABLE IF NOT EXISTS git_blog_shares (
-        id TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, blog_id TEXT NOT NULL,
-        article_slug TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'document',
-        password_hash TEXT NOT NULL DEFAULT '', password_salt TEXT NOT NULL DEFAULT '',
-        password_version INTEGER NOT NULL DEFAULT 0, expires_at TEXT, max_views INTEGER,
-        enabled INTEGER NOT NULL DEFAULT 1, created_by_type TEXT NOT NULL,
-        created_by_label TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS git_blog_share_visitors (
-        share_id TEXT NOT NULL, visitor_hash TEXT NOT NULL,
-        first_opened_at TEXT NOT NULL, last_opened_at TEXT NOT NULL,
-        PRIMARY KEY(share_id, visitor_hash)
-      );
-      CREATE TABLE IF NOT EXISTS git_blog_share_unlocks (
-        share_id TEXT NOT NULL, visitor_hash TEXT NOT NULL, password_version INTEGER NOT NULL,
-        expires_at TEXT NOT NULL, PRIMARY KEY(share_id, visitor_hash)
-      );
-      CREATE INDEX IF NOT EXISTS idx_git_blog_articles_date ON git_blog_articles(blog_id, published_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_git_blog_runs_blog ON git_blog_runs(blog_id, started_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_git_blog_snapshots_blog ON git_blog_snapshots(blog_id, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_git_blog_themes_owner ON git_blog_themes(owner_user_id, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_git_blog_access_logs_blog ON git_blog_access_logs(blog_id, requested_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_git_blog_access_users_blog ON git_blog_access_users(blog_id);
-      CREATE INDEX IF NOT EXISTS idx_git_blog_access_passwords_blog ON git_blog_access_passwords(blog_id);
-      CREATE INDEX IF NOT EXISTS idx_git_blog_shares_blog ON git_blog_shares(blog_id, created_at DESC);
-    """)
-    columns = {row["name"] for row in conn.execute("PRAGMA table_info(git_blog_blogs)").fetchall()}
-    if "effective_config_json" not in columns:
-        conn.execute("ALTER TABLE git_blog_blogs ADD COLUMN effective_config_json TEXT NOT NULL DEFAULT '{}'")
-    if "github_key_id" not in columns:
-        conn.execute("ALTER TABLE git_blog_blogs ADD COLUMN github_key_id TEXT NOT NULL DEFAULT ''")
-    if "auto_sync_enabled" not in columns:
-        conn.execute("ALTER TABLE git_blog_blogs ADD COLUMN auto_sync_enabled INTEGER NOT NULL DEFAULT 1")
-    if "render_fingerprint" not in columns:
-        conn.execute("ALTER TABLE git_blog_blogs ADD COLUMN render_fingerprint TEXT NOT NULL DEFAULT ''")
-    if "visibility" not in columns:
-        conn.execute("ALTER TABLE git_blog_blogs ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public'")
-    if "share_enabled" not in columns:
-        conn.execute("ALTER TABLE git_blog_blogs ADD COLUMN share_enabled INTEGER NOT NULL DEFAULT 0")
-    if "everyone_can_share" not in columns:
-        conn.execute("ALTER TABLE git_blog_blogs ADD COLUMN everyone_can_share INTEGER NOT NULL DEFAULT 0")
-        conn.execute("UPDATE git_blog_blogs SET everyone_can_share=1 WHERE visibility='public'")
-    conn.commit()
 
 
 def _fernet() -> Fernet:
@@ -268,19 +156,22 @@ def _row(row: sqlite3.Row) -> dict[str, Any]:
     return data
 
 
+@storage.serialized
 def _owner_blog(blog_id: str, user: User) -> sqlite3.Row:
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         row = conn.execute("SELECT * FROM git_blog_blogs WHERE id=? AND owner_user_id=?", (blog_id, user.id)).fetchone()
     if row is None: raise ToolboxError("BLOG_NOT_FOUND", "博客不存在", status_code=404)
     return row
 
 
+@storage.serialized
 def list_blogs(user: User) -> list[dict[str, Any]]:
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         rows = conn.execute("SELECT * FROM git_blog_blogs WHERE owner_user_id=? ORDER BY created_at DESC", (user.id,)).fetchall()
     return [_row(row) for row in rows]
 
 
+@storage.serialized
 def get_blog(blog_id: str, user: User) -> dict[str, Any]: return _row(_owner_blog(blog_id, user))
 
 
@@ -299,10 +190,11 @@ def _access_password_public(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+@storage.serialized
 def get_access_settings(blog_id: str, user: User) -> dict[str, Any]:
     blog = _owner_blog(blog_id, user)
     users = _active_users()
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         grants = conn.execute(
             "SELECT * FROM git_blog_access_users WHERE blog_id=? ORDER BY granted_at", (blog_id,)
         ).fetchall()
@@ -321,16 +213,18 @@ def get_access_settings(blog_id: str, user: User) -> dict[str, Any]:
     }
 
 
+@storage.serialized
 def set_blog_visibility(blog_id: str, visibility: str, user: User) -> dict[str, Any]:
     _owner_blog(blog_id, user)
     if visibility not in {"public", "private"}:
         raise ToolboxError("INVALID_VISIBILITY", "博客可见性不合法", status_code=400)
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         conn.execute("UPDATE git_blog_blogs SET visibility=?,updated_at=? WHERE id=?", (visibility, _now(), blog_id))
         conn.commit()
     return get_access_settings(blog_id, user)
 
 
+@storage.serialized
 def add_access_user(blog_id: str, username: str, can_share: bool, owner: User) -> dict[str, Any]:
     _owner_blog(blog_id, owner)
     username = username.strip()
@@ -339,7 +233,7 @@ def add_access_user(blog_id: str, username: str, can_share: bool, owner: User) -
         raise ToolboxError("USER_NOT_FOUND", "用户不存在或已被禁用", status_code=404)
     if target.id == owner.id:
         raise ToolboxError("OWNER_ALREADY_ALLOWED", "博客所有者始终拥有全部权限", status_code=400)
-    with _conn() as conn:
+    with _conn(owner.id) as conn:
         conn.execute(
             "INSERT INTO git_blog_access_users(blog_id,user_id,can_share,granted_at) VALUES(?,?,?,?) "
             "ON CONFLICT(blog_id,user_id) DO UPDATE SET can_share=excluded.can_share",
@@ -349,9 +243,10 @@ def add_access_user(blog_id: str, username: str, can_share: bool, owner: User) -
     return get_access_settings(blog_id, owner)
 
 
+@storage.serialized
 def update_access_user(blog_id: str, user_id: str, can_share: bool, owner: User) -> dict[str, Any]:
     _owner_blog(blog_id, owner)
-    with _conn() as conn:
+    with _conn(owner.id) as conn:
         changed = conn.execute(
             "UPDATE git_blog_access_users SET can_share=? WHERE blog_id=? AND user_id=?",
             (1 if can_share else 0, blog_id, user_id),
@@ -362,21 +257,23 @@ def update_access_user(blog_id: str, user_id: str, can_share: bool, owner: User)
     return get_access_settings(blog_id, owner)
 
 
+@storage.serialized
 def remove_access_user(blog_id: str, user_id: str, owner: User) -> dict[str, Any]:
     _owner_blog(blog_id, owner)
-    with _conn() as conn:
+    with _conn(owner.id) as conn:
         conn.execute("DELETE FROM git_blog_access_users WHERE blog_id=? AND user_id=?", (blog_id, user_id))
         conn.commit()
     return get_access_settings(blog_id, owner)
 
 
+@storage.serialized
 def add_access_password(blog_id: str, label: str, password: str, can_share: bool, owner: User) -> dict[str, Any]:
     _owner_blog(blog_id, owner)
     label, password = label.strip()[:100], password[:256]
     if not label or not password:
         raise ToolboxError("INVALID_ACCESS_PASSWORD", "密码名称和密码不能为空", status_code=400)
     salt = secrets.token_hex(16)
-    with _conn() as conn:
+    with _conn(owner.id) as conn:
         rows = conn.execute("SELECT password_hash,password_salt FROM git_blog_access_passwords WHERE blog_id=?", (blog_id,)).fetchall()
         if any(verify_password(password, row["password_salt"], row["password_hash"]) for row in rows):
             raise ToolboxError("DUPLICATE_ACCESS_PASSWORD", "该访问密码已存在", status_code=409)
@@ -390,9 +287,10 @@ def add_access_password(blog_id: str, label: str, password: str, can_share: bool
     return _access_password_public(row)
 
 
+@storage.serialized
 def update_access_password(blog_id: str, password_id: str, payload: dict[str, Any], owner: User) -> dict[str, Any]:
     _owner_blog(blog_id, owner)
-    with _conn() as conn:
+    with _conn(owner.id) as conn:
         row = conn.execute("SELECT * FROM git_blog_access_passwords WHERE id=? AND blog_id=?", (password_id, blog_id)).fetchone()
         if row is None:
             raise ToolboxError("ACCESS_PASSWORD_NOT_FOUND", "访问密码不存在", status_code=404)
@@ -422,9 +320,10 @@ def update_access_password(blog_id: str, password_id: str, payload: dict[str, An
     return _access_password_public(changed)
 
 
+@storage.serialized
 def remove_access_password(blog_id: str, password_id: str, owner: User) -> None:
     _owner_blog(blog_id, owner)
-    with _conn() as conn:
+    with _conn(owner.id) as conn:
         conn.execute("DELETE FROM git_blog_access_sessions WHERE password_id=?", (password_id,))
         changed = conn.execute("DELETE FROM git_blog_access_passwords WHERE id=? AND blog_id=?", (password_id, blog_id)).rowcount
         conn.commit()
@@ -432,13 +331,14 @@ def remove_access_password(blog_id: str, password_id: str, owner: User) -> None:
         raise ToolboxError("ACCESS_PASSWORD_NOT_FOUND", "访问密码不存在", status_code=404)
 
 
+@storage.serialized
 def blog_access(blog: dict[str, Any], user: User | None, visitor_token: str = "") -> dict[str, Any]:
     is_public = blog.get("visibility", "public") == "public"
     everyone_can_share = bool(blog.get("everyoneCanShare", False))
     if user and user.id == blog["ownerUserId"]:
         return {"allowed": True, "canShare": True, "kind": "owner", "label": user.username}
     if user:
-        with _conn() as conn:
+        with _conn(blog["ownerUserId"]) as conn:
             grant = conn.execute("SELECT can_share FROM git_blog_access_users WHERE blog_id=? AND user_id=?", (blog["id"], user.id)).fetchone()
         if grant:
             return {"allowed": True, "canShare": everyone_can_share or bool(grant["can_share"]), "kind": "user", "label": user.username}
@@ -446,7 +346,7 @@ def blog_access(blog: dict[str, Any], user: User | None, visitor_token: str = ""
             return {"allowed": True, "canShare": everyone_can_share, "kind": "user", "label": user.username}
     visitor_hash = _visitor_hash(visitor_token)
     if visitor_hash:
-        with _conn() as conn:
+        with _conn(blog["ownerUserId"]) as conn:
             grant = conn.execute(
                 "SELECT p.label,p.can_share FROM git_blog_access_sessions s JOIN git_blog_access_passwords p ON p.id=s.password_id "
                 "WHERE s.blog_id=? AND s.visitor_hash=? AND s.expires_at>? AND p.enabled=1",
@@ -457,10 +357,11 @@ def blog_access(blog: dict[str, Any], user: User | None, visitor_token: str = ""
     return {"allowed": is_public, "canShare": is_public and everyone_can_share, "kind": "anonymous", "label": "匿名访客"}
 
 
+@storage.serialized
 def unlock_blog(blog: dict[str, Any], password: str, visitor_token: str) -> dict[str, Any]:
     if not password or not visitor_token:
         raise ToolboxError("INVALID_BLOG_PASSWORD", "访问密码错误", status_code=401)
-    with _conn() as conn:
+    with _conn(blog["ownerUserId"]) as conn:
         rows = conn.execute("SELECT * FROM git_blog_access_passwords WHERE blog_id=? AND enabled=1", (blog["id"],)).fetchall()
         matched = next((row for row in rows if verify_password(password, row["password_salt"], row["password_hash"])), None)
         if matched is None:
@@ -475,11 +376,12 @@ def unlock_blog(blog: dict[str, Any], password: str, visitor_token: str) -> dict
     return {"allowed": True, "canShare": bool(blog.get("everyoneCanShare")) or bool(matched["can_share"]), "label": matched["label"]}
 
 
+@storage.serialized
 def lock_blog(blog: dict[str, Any], visitor_token: str) -> None:
     visitor_hash = _visitor_hash(visitor_token)
     if not visitor_hash:
         return
-    with _conn() as conn:
+    with _conn(blog["ownerUserId"]) as conn:
         conn.execute(
             "DELETE FROM git_blog_access_sessions WHERE blog_id=? AND visitor_hash=?",
             (blog["id"], visitor_hash),
@@ -497,8 +399,9 @@ def _theme_row(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+@storage.serialized
 def list_themes(user: User) -> list[dict[str, Any]]:
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         rows = conn.execute(
             "SELECT * FROM git_blog_themes WHERE owner_user_id=? ORDER BY created_at DESC",
             (user.id,),
@@ -506,6 +409,7 @@ def list_themes(user: User) -> list[dict[str, Any]]:
     return [_theme_row(row) for row in rows]
 
 
+@storage.exclusive
 def save_theme(upload: Any, user: User) -> dict[str, Any]:
     filename = PurePosixPath(str(upload.filename or "").replace("\\", "/")).name
     if PurePosixPath(filename).suffix.lower() != ".css":
@@ -519,7 +423,7 @@ def save_theme(upload: Any, user: User) -> dict[str, Any]:
     if len(raw) > MAX_THEME_BYTES:
         raise ToolboxError("THEME_TOO_LARGE", "主题 CSS 不能超过 2 MiB", status_code=400)
     theme_id, created_at = uuid4().hex, _now()
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         duplicate = conn.execute(
             "SELECT 1 FROM git_blog_themes WHERE owner_user_id=? AND lower(name)=lower(?)",
             (user.id, name),
@@ -535,8 +439,9 @@ def save_theme(upload: Any, user: User) -> dict[str, Any]:
     return _theme_row(row)
 
 
+@storage.serialized
 def theme_css(theme_id: str, user: User) -> bytes:
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         row = conn.execute(
             "SELECT css FROM git_blog_themes WHERE id=? AND owner_user_id=?",
             (theme_id,user.id),
@@ -546,8 +451,9 @@ def theme_css(theme_id: str, user: User) -> bytes:
     return bytes(row["css"])
 
 
+@storage.exclusive
 def delete_theme(theme_id: str, user: User) -> int:
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         theme = conn.execute(
             "SELECT 1 FROM git_blog_themes WHERE id=? AND owner_user_id=?",
             (theme_id,user.id),
@@ -574,11 +480,12 @@ def delete_theme(theme_id: str, user: User) -> int:
     return affected
 
 
+@storage.serialized
 def public_theme_css(blog: dict[str, Any]) -> bytes | None:
     theme_id = str((blog.get("config") or {}).get("site", {}).get("customThemeId") or "")
     if not theme_id:
         return None
-    with _conn() as conn:
+    with _conn(blog["ownerUserId"]) as conn:
         row = conn.execute(
             "SELECT css FROM git_blog_themes WHERE id=? AND owner_user_id=?",
             (theme_id,blog["ownerUserId"]),
@@ -613,12 +520,14 @@ def _render_fingerprint(blog: sqlite3.Row | dict[str, Any], commit: str | None =
     return hashlib.sha256(encoded).hexdigest()
 
 
+@storage.exclusive
 def create_blog(payload: dict[str, Any], user: User) -> dict[str, Any]:
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         count = conn.execute("SELECT COUNT(*) FROM git_blog_blogs WHERE owner_user_id=?", (user.id,)).fetchone()[0]
         if count >= MAX_BLOGS_PER_USER: raise ToolboxError("BLOG_LIMIT", f"每个用户最多创建 {MAX_BLOGS_PER_USER} 个博客", status_code=400)
         now, blog_id = _now(), uuid4().hex
         slug, repo, branch = _normalize_slug(str(payload.get("slug") or "")), _normalize_repo(str(payload.get("repoUrl") or "")), _validate_branch(str(payload.get("branch") or "main"))
+        storage.check_slug(slug)
         name = str(payload.get("name") or "").strip() or slug
         interval = int(payload.get("syncIntervalMinutes") or 15)
         if not MIN_SYNC_MINUTES <= interval <= MAX_SYNC_MINUTES: raise ToolboxError("INVALID_INTERVAL", "同步周期必须在 5 到 1440 分钟之间", status_code=400)
@@ -634,6 +543,7 @@ def create_blog(payload: dict[str, Any], user: User) -> dict[str, Any]:
     return _row(row)
 
 
+@storage.exclusive
 def update_blog(blog_id: str, payload: dict[str, Any], user: User) -> dict[str, Any]:
     old = _owner_blog(blog_id, user); values = dict(old)
     mapping = {"name":"name", "repoUrl":"repo_url", "branch":"branch", "contentRoot":"content_root", "syncIntervalMinutes":"sync_interval_minutes", "enabled":"enabled", "autoSyncEnabled":"auto_sync_enabled"}
@@ -650,7 +560,9 @@ def update_blog(blog_id: str, payload: dict[str, Any], user: User) -> dict[str, 
             value = str(value).strip()
         elif public in {"enabled", "autoSyncEnabled"}: value = 1 if value else 0
         values[db] = value
-    if "slug" in payload: values["slug"] = _normalize_slug(str(payload["slug"]))
+    if "slug" in payload:
+        values["slug"] = _normalize_slug(str(payload["slug"]))
+        storage.check_slug(values["slug"], excluding_blog=blog_id)
     if not str(values["name"] or "").strip(): values["name"] = values["slug"]
     if "config" in payload: values["config_json"] = json.dumps(_normalise_config(payload["config"]), ensure_ascii=False)
     if "githubKeyId" in payload:
@@ -660,7 +572,7 @@ def update_blog(blog_id: str, payload: dict[str, Any], user: User) -> dict[str, 
     if values["current_commit"] and _render_fingerprint(values) != values["render_fingerprint"]:
         values["sync_status"] = "queued"
     values["updated_at"], values["next_sync_at"] = _now(), _now()
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         try:
             _validate_custom_theme(json.loads(values["config_json"]), user, conn)
             conn.execute("""UPDATE git_blog_blogs SET name=:name,slug=:slug,repo_url=:repo_url,branch=:branch,content_root=:content_root,sync_interval_minutes=:sync_interval_minutes,config_json=:config_json,github_key_id=:github_key_id,enabled=:enabled,auto_sync_enabled=:auto_sync_enabled,sync_status=:sync_status,updated_at=:updated_at,next_sync_at=:next_sync_at WHERE id=:id""", values); conn.commit()
@@ -669,9 +581,14 @@ def update_blog(blog_id: str, payload: dict[str, Any], user: User) -> dict[str, 
     return _row(row)
 
 
+@storage.exclusive
 def delete_blog(blog_id: str, user: User) -> None:
+    from tools.git_blog.backend.cleanup import _queue_file, retry_pending_files
+
     _owner_blog(blog_id,user)
-    with _conn() as conn:
+    with _conn(user.id) as conn:
+        _queue_file(conn, f"files/snapshots/{blog_id}")
+        _queue_file(conn, f"files/templates/{blog_id}")
         share_ids = [row[0] for row in conn.execute("SELECT id FROM git_blog_shares WHERE blog_id=?", (blog_id,)).fetchall()]
         for share_id in share_ids:
             conn.execute("DELETE FROM git_blog_share_unlocks WHERE share_id=?", (share_id,))
@@ -679,23 +596,26 @@ def delete_blog(blog_id: str, user: User) -> None:
         for table in ("git_blog_access_users", "git_blog_access_passwords", "git_blog_access_sessions", "git_blog_shares", "git_blog_access_logs", "git_blog_assets", "git_blog_articles", "git_blog_runs", "git_blog_snapshots"):
             conn.execute(f"DELETE FROM {table} WHERE blog_id=?", (blog_id,))
         conn.execute("DELETE FROM git_blog_blogs WHERE id=?",(blog_id,)); conn.commit()
-    shutil.rmtree(_root()/"snapshots"/blog_id, ignore_errors=True)
+    retry_pending_files(user.id)
 
 
+@storage.serialized
 def request_sync(blog_id: str, user: User) -> None:
     _owner_blog(blog_id,user)
-    with _conn() as conn: conn.execute("UPDATE git_blog_blogs SET next_sync_at=?, sync_status='queued', updated_at=? WHERE id=?",(_now(),_now(),blog_id)); conn.commit()
+    with _conn(user.id) as conn: conn.execute("UPDATE git_blog_blogs SET next_sync_at=?, sync_status='queued', updated_at=? WHERE id=?",(_now(),_now(),blog_id)); conn.commit()
 
 
+@storage.serialized
 def list_runs(blog_id: str, user: User) -> list[dict[str, Any]]:
     _owner_blog(blog_id,user)
-    with _conn() as conn: rows=conn.execute("SELECT * FROM git_blog_runs WHERE blog_id=? ORDER BY started_at DESC LIMIT 20",(blog_id,)).fetchall()
+    with _conn(user.id) as conn: rows=conn.execute("SELECT * FROM git_blog_runs WHERE blog_id=? ORDER BY started_at DESC LIMIT 20",(blog_id,)).fetchall()
     return [{**dict(row),"warnings":json.loads(row["warnings_json"])} for row in rows]
 
 
+@storage.serialized
 def list_access_logs(blog_id: str, user: User) -> list[dict[str, Any]]:
     _owner_blog(blog_id, user)
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         rows = conn.execute(
             "SELECT * FROM git_blog_access_logs WHERE blog_id=? ORDER BY requested_at DESC LIMIT 200",
             (blog_id,),
@@ -703,6 +623,7 @@ def list_access_logs(blog_id: str, user: User) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+@storage.serialized
 def record_access(blog: dict[str, Any], request: Any, *, status_code: int, article_slug: str = "") -> None:
     """Store the configured subset of an anonymous public request."""
     logs = (blog.get("config") or {}).get("logs", {})
@@ -714,7 +635,7 @@ def record_access(blog: dict[str, Any], request: Any, *, status_code: int, artic
         referrer = request.headers.get("referer", "")[:1000] if logs.get("recordReferrer", True) else ""
         retention = max(1, min(365, int(logs.get("retentionDays") or 30)))
         cutoff = (datetime.now(timezone.utc) - timedelta(days=retention)).isoformat()
-        with _conn() as conn:
+        with _conn(blog["ownerUserId"]) as conn:
             conn.execute(
                 """INSERT INTO git_blog_access_logs(id,blog_id,requested_at,path,method,status_code,article_slug,remote_address,user_agent,referrer)
                    VALUES(?,?,?,?,?,?,?,?,?,?)""",
@@ -826,21 +747,31 @@ def _render(markdown: str, *, source: str, source_map: dict[str,str], blog_slug:
     return json.loads(result.stdout)["html"]
 
 
-def _snapshot_dir(blog_id: str, commit: str) -> Path: return _root()/"snapshots"/blog_id/commit
+def _snapshot_dir(blog_id: str, commit: str) -> Path:
+    return storage.user_root(storage.find_owner("git_blog_blogs", "id", blog_id)) / "files" / "snapshots" / blog_id / commit
 
 
+@storage.serialized
 def _reconcile_snapshots(blog_id: str) -> None:
     """Register snapshots created before snapshot metadata was introduced."""
-    snapshot_root = _root() / "snapshots" / blog_id
+    from tools.git_blog.backend.cleanup import retry_pending_files
+
+    owner_id = storage.find_owner("git_blog_blogs", "id", blog_id)
+    retry_pending_files(owner_id)
+    with _conn(owner_id) as conn:
+        pending = {row["path"] for row in conn.execute("SELECT path FROM git_blog_pending_files")}
+    snapshot_root = _snapshot_dir(blog_id, "")
     if not snapshot_root.is_dir():
         return
     discovered: list[tuple[str, str, str]] = []
     for path in snapshot_root.iterdir():
+        if f"files/snapshots/{blog_id}" in pending or f"files/snapshots/{blog_id}/{path.name}" in pending:
+            continue
         if path.is_dir() and re.fullmatch(r"[0-9a-fA-F]{40,64}", path.name):
             created_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
             discovered.append((blog_id, path.name.lower(), created_at))
     if discovered:
-        with _conn() as conn:
+        with _blog_conn(blog_id) as conn:
             conn.executemany(
                 "INSERT OR IGNORE INTO git_blog_snapshots(blog_id,commit_hash,created_at) VALUES(?,?,?)",
                 discovered,
@@ -848,8 +779,12 @@ def _reconcile_snapshots(blog_id: str) -> None:
             conn.commit()
 
 
+@storage.serialized
 def _prune_snapshots(blog_id: str) -> None:
-    with _conn() as conn:
+    from tools.git_blog.backend.cleanup import _queue_file, retry_pending_files
+
+    owner_id = storage.find_owner("git_blog_blogs", "id", blog_id)
+    with _blog_conn(blog_id) as conn:
         blog = conn.execute("SELECT current_commit FROM git_blog_blogs WHERE id=?", (blog_id,)).fetchone()
         current = blog["current_commit"] if blog else ""
         rows = conn.execute(
@@ -862,20 +797,22 @@ def _prune_snapshots(blog_id: str) -> None:
             retained = [*retained[:MAX_SNAPSHOTS - 1], current]
         stale = [commit for commit in commits if commit not in retained]
         if stale:
+            for commit in stale:
+                _queue_file(conn, f"files/snapshots/{blog_id}/{commit}")
             conn.executemany(
                 "DELETE FROM git_blog_snapshots WHERE blog_id=? AND commit_hash=?",
                 [(blog_id, commit) for commit in stale],
             )
             conn.commit()
-    for commit in stale:
-        shutil.rmtree(_snapshot_dir(blog_id, commit), ignore_errors=True)
+    retry_pending_files(owner_id)
 
 
+@storage.exclusive
 def list_snapshots(blog_id: str, user: User) -> list[dict[str, Any]]:
     blog = _owner_blog(blog_id, user)
     _reconcile_snapshots(blog_id)
     _prune_snapshots(blog_id)
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         rows = conn.execute(
             "SELECT commit_hash,created_at FROM git_blog_snapshots WHERE blog_id=? ORDER BY CASE WHEN commit_hash=? THEN 0 ELSE 1 END, created_at DESC, commit_hash DESC LIMIT ?",
             (blog_id, blog["current_commit"], MAX_SNAPSHOTS),
@@ -963,45 +900,60 @@ def _replace_snapshot_index(conn: sqlite3.Connection, blog_id: str, effective: d
 
 
 def sync_due_blogs() -> None:
-    now=_now()
-    all_users={u.id:u for u in list_users()}
-    with _conn() as conn:
-        conn.execute("DELETE FROM git_blog_access_sessions WHERE expires_at<=?", (now,))
-        conn.execute("DELETE FROM git_blog_share_unlocks WHERE expires_at<=?", (now,))
-        orphan_ids=[row["id"] for row in conn.execute("SELECT id,owner_user_id FROM git_blog_blogs").fetchall() if row["owner_user_id"] not in all_users]
-        rows=conn.execute("SELECT id FROM git_blog_blogs WHERE enabled=1 AND sync_status<>'syncing' AND sync_status NOT LIKE 'syncing_%' AND (sync_status='queued' OR (auto_sync_enabled=1 AND next_sync_at<=?)) ORDER BY next_sync_at LIMIT 3",(now,)).fetchall()
-    for orphan_id in orphan_ids:
-        with _conn() as conn:
-            share_ids = [item[0] for item in conn.execute("SELECT id FROM git_blog_shares WHERE blog_id=?", (orphan_id,)).fetchall()]
-            for share_id in share_ids:
-                conn.execute("DELETE FROM git_blog_share_unlocks WHERE share_id=?", (share_id,))
-                conn.execute("DELETE FROM git_blog_share_visitors WHERE share_id=?", (share_id,))
-            for table in ("git_blog_access_users", "git_blog_access_passwords", "git_blog_access_sessions", "git_blog_shares", "git_blog_access_logs", "git_blog_assets", "git_blog_articles", "git_blog_runs", "git_blog_snapshots"):
-                conn.execute(f"DELETE FROM {table} WHERE blog_id=?", (orphan_id,))
-            conn.execute("DELETE FROM git_blog_blogs WHERE id=?",(orphan_id,)); conn.commit()
-        shutil.rmtree(_root()/"snapshots"/orphan_id, ignore_errors=True)
-    users={user_id:user for user_id,user in all_users.items() if not user.disabled}
-    for row in rows:
-        blog_id=row["id"]
-        with _conn() as conn: owner=conn.execute("SELECT owner_user_id FROM git_blog_blogs WHERE id=?",(blog_id,)).fetchone()
-        user=users.get(owner["owner_user_id"]) if owner else None
-        if user is None or not can_access_tool(TOOL_ID,user):
-            with _conn() as conn: conn.execute("UPDATE git_blog_blogs SET sync_status='paused', next_sync_at=? WHERE id=?",((datetime.now(timezone.utc)+timedelta(minutes=15)).isoformat(),blog_id)); conn.commit()
+    """An incomplete migration blocks sync without repeating startup errors."""
+    try:
+        _sync_due_blogs()
+    except ToolboxError as error:
+        if error.code != "GIT_BLOG_MIGRATION_REQUIRED":
+            raise
+
+
+@storage.sync_serialized
+def _sync_due_blogs() -> None:
+    storage.require_migrated()
+    from tools.git_blog.backend.cleanup import retry_pending_files, handle_user_data, CATEGORIES
+
+    now = _now()
+    users = {user.id: user for user in list_users()}
+    due = []
+    for owner_id, _path in storage.user_databases():
+        if owner_id not in users:
+            handle_user_data("delete", owner_id, CATEGORIES, None, None)
             continue
+        retry_pending_files(owner_id)
+        with _conn(owner_id) as conn:
+            conn.execute("DELETE FROM git_blog_access_sessions WHERE expires_at<=?", (now,))
+            conn.execute("DELETE FROM git_blog_share_unlocks WHERE expires_at<=?", (now,))
+            rows = conn.execute("SELECT id,next_sync_at FROM git_blog_blogs WHERE enabled=1 AND sync_status<>'syncing' AND sync_status NOT LIKE 'syncing_%' AND (sync_status='queued' OR (auto_sync_enabled=1 AND next_sync_at<=?)) ORDER BY next_sync_at LIMIT 3", (now,)).fetchall()
+            user = users.get(owner_id)
+            if user is None or user.disabled or not can_access_tool(TOOL_ID, user):
+                for row in rows:
+                    conn.execute("UPDATE git_blog_blogs SET sync_status='paused',next_sync_at=? WHERE id=?", ((datetime.now(timezone.utc)+timedelta(minutes=15)).isoformat(), row["id"]))
+                continue
+            due.extend((row["next_sync_at"], row["id"]) for row in rows)
+    for _time, blog_id in sorted(due)[:3]:
         sync_blog(blog_id)
 
 
+
+@storage.serialized
 def _set_sync_status(blog_id: str, status: str) -> None:
-    with _conn() as conn:
+    with _blog_conn(blog_id) as conn:
         conn.execute("UPDATE git_blog_blogs SET sync_status=? WHERE id=?", (status,blog_id))
         conn.commit()
 
 
+@storage.sync_serialized
 def sync_blog(blog_id: str) -> None:
-    with _conn() as conn: blog=conn.execute("SELECT * FROM git_blog_blogs WHERE id=?",(blog_id,)).fetchone()
+    from tools.git_blog.backend.cleanup import retry_pending_files
+
+    with _blog_conn(blog_id) as conn: blog=conn.execute("SELECT * FROM git_blog_blogs WHERE id=?",(blog_id,)).fetchone()
     if blog is None: return
+    if retry_pending_files(blog["owner_user_id"]):
+        _set_sync_status(blog_id, "queued")
+        return
     run_id, started=uuid4().hex,_now()
-    with _conn() as conn:
+    with _blog_conn(blog_id) as conn:
         conn.execute("INSERT INTO git_blog_runs(id,blog_id,status,started_at) VALUES(?,?,?,?)",(run_id,blog_id,"running",started)); conn.execute("UPDATE git_blog_blogs SET sync_status='syncing_checking',last_attempt_at=?,last_error='' WHERE id=?",(started,blog_id)); conn.commit()
     warnings: list[str]=[]
     temp: Path | None = None
@@ -1031,7 +983,7 @@ def sync_blog(blog_id: str) -> None:
         expected_fingerprint = _render_fingerprint(blog,remote_commit)
         if not source_changed and not snapshot_missing and blog["render_fingerprint"] == expected_fingerprint:
             finished = _now()
-            with _conn() as conn:
+            with _blog_conn(blog_id) as conn:
                 conn.execute(
                     "UPDATE git_blog_blogs SET sync_status='success',last_error='',last_success_at=?,next_sync_at=?,updated_at=? WHERE id=?",
                     (finished,next_time,finished,blog_id),
@@ -1045,7 +997,7 @@ def sync_blog(blog_id: str) -> None:
         commit = remote_commit
         if source_changed or snapshot_missing:
             _set_sync_status(blog_id,"syncing_cloning")
-            temp=Path(tempfile.mkdtemp(prefix="git-blog-",dir=_root()))
+            temp=Path(tempfile.mkdtemp(prefix="git-blog-",dir=storage.temp_dir(blog["owner_user_id"])))
             checkout=temp/"repo"
             _git(["clone","--depth","1","--branch",blog["branch"],clone_url,str(checkout)],private_key=private_key,proxy_url=proxy_url)
             commit=_git(["rev-parse","HEAD"],cwd=checkout).strip().lower()
@@ -1068,7 +1020,7 @@ def sync_blog(blog_id: str) -> None:
             message = f"仓库版本未变化，已应用博客配置更新，共 {len(articles)} 篇文章"
         _reconcile_snapshots(blog_id)
         _set_sync_status(blog_id,"syncing_publishing")
-        with _conn() as conn:
+        with _blog_conn(blog_id) as conn:
             _replace_snapshot_index(conn, blog_id, effective, articles, valid_assets)
             conn.execute("INSERT OR IGNORE INTO git_blog_snapshots(blog_id,commit_hash,created_at) VALUES(?,?,?)", (blog_id,commit,_now()))
             conn.execute("UPDATE git_blog_blogs SET current_commit=?,render_fingerprint=?,effective_config_json=?,sync_status='success',last_error='',last_success_at=?,next_sync_at=?,updated_at=? WHERE id=?",(commit,render_fingerprint,json.dumps(effective,ensure_ascii=False),_now(),next_time,_now(),blog_id))
@@ -1079,13 +1031,14 @@ def sync_blog(blog_id: str) -> None:
             shutil.rmtree(target, ignore_errors=True)
         message=exc.message if isinstance(exc,ToolboxError) else str(exc)
         next_time=(datetime.now(timezone.utc)+timedelta(minutes=int(blog["sync_interval_minutes"]))).isoformat()
-        with _conn() as conn:
+        with _blog_conn(blog_id) as conn:
             conn.execute("UPDATE git_blog_blogs SET sync_status='failed',last_error=?,next_sync_at=? WHERE id=?",(message,next_time,blog_id)); conn.execute("UPDATE git_blog_runs SET status='failed',message=?,finished_at=? WHERE id=?",(message,_now(),run_id)); conn.commit()
     finally:
         if temp is not None:
             shutil.rmtree(temp, ignore_errors=True)
 
 
+@storage.exclusive
 def rollback_snapshot(blog_id: str, commit: str, user: User) -> dict[str, Any]:
     blog = _owner_blog(blog_id, user)
     commit = commit.strip().lower()
@@ -1093,20 +1046,20 @@ def rollback_snapshot(blog_id: str, commit: str, user: User) -> dict[str, Any]:
         raise ToolboxError("INVALID_COMMIT", "快照提交哈希不合法", status_code=400)
     _reconcile_snapshots(blog_id)
     _prune_snapshots(blog_id)
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         known = conn.execute("SELECT 1 FROM git_blog_snapshots WHERE blog_id=? AND commit_hash=?", (blog_id, commit)).fetchone()
     target = _snapshot_dir(blog_id, commit)
     if known is None or not target.is_dir():
         raise ToolboxError("SNAPSHOT_NOT_FOUND", "快照不存在或已被清理", status_code=404)
     run_id, started = uuid4().hex, _now()
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         conn.execute("INSERT INTO git_blog_runs(id,blog_id,status,commit_hash,message,started_at) VALUES(?,?,?,?,?,?)", (run_id,blog_id,"running",commit,"正在回滚快照",started))
         conn.commit()
     try:
         effective, articles, assets = _prepare_snapshot(blog, target)
         render_fingerprint = _render_fingerprint(blog,commit)
         message = f"已回滚至 {commit[:8]}，自动同步已关闭"
-        with _conn() as conn:
+        with _conn(user.id) as conn:
             _replace_snapshot_index(conn, blog_id, effective, articles, assets)
             conn.execute(
                 "UPDATE git_blog_blogs SET current_commit=?,render_fingerprint=?,effective_config_json=?,auto_sync_enabled=0,sync_status='success',last_error='',updated_at=? WHERE id=?",
@@ -1118,7 +1071,7 @@ def rollback_snapshot(blog_id: str, commit: str, user: User) -> dict[str, Any]:
         return _row(updated)
     except Exception as exc:
         message = exc.message if isinstance(exc, ToolboxError) else str(exc)
-        with _conn() as conn:
+        with _conn(user.id) as conn:
             conn.execute("UPDATE git_blog_runs SET status='failed',message=?,finished_at=? WHERE id=?", (message,_now(),run_id))
             conn.commit()
         if isinstance(exc, ToolboxError):
@@ -1137,9 +1090,10 @@ def _share_public(row: sqlite3.Row, *, views: int = 0) -> dict[str, Any]:
     }
 
 
+@storage.serialized
 def get_sharing_settings(blog_id: str, user: User) -> dict[str, Any]:
     blog = _owner_blog(blog_id, user)
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         rows = conn.execute(
             "SELECT s.*,COUNT(v.visitor_hash) AS view_count FROM git_blog_shares s "
             "LEFT JOIN git_blog_share_visitors v ON v.share_id=s.id WHERE s.blog_id=? GROUP BY s.id ORDER BY s.created_at DESC",
@@ -1152,10 +1106,11 @@ def get_sharing_settings(blog_id: str, user: User) -> dict[str, Any]:
     }
 
 
+@storage.serialized
 def set_sharing_enabled(blog_id: str, enabled: bool, user: User, everyone_can_share: bool | None = None) -> dict[str, Any]:
     blog = _owner_blog(blog_id, user)
     everyone = bool(blog["everyone_can_share"]) if everyone_can_share is None else everyone_can_share
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         conn.execute(
             "UPDATE git_blog_blogs SET share_enabled=?,everyone_can_share=?,updated_at=? WHERE id=?",
             (1 if enabled else 0, 1 if everyone else 0, _now(), blog_id),
@@ -1192,6 +1147,7 @@ def _normalise_share_payload(payload: dict[str, Any], current: sqlite3.Row | Non
     return {"mode": mode, "expiresAt": expires_at, "maxViews": max_views}
 
 
+@storage.serialized
 def create_share(blog_slug: str, article_slug: str, payload: dict[str, Any], user: User | None, visitor_token: str) -> dict[str, Any]:
     blog = public_blog(blog_slug)
     if blog is None:
@@ -1208,7 +1164,7 @@ def create_share(blog_slug: str, article_slug: str, payload: dict[str, Any], use
     password = str(payload.get("password") or "")[:256]
     salt = secrets.token_hex(16) if password else ""
     now, share_id, token = _now(), uuid4().hex, secrets.token_urlsafe(32)
-    with _conn() as conn:
+    with _conn(blog["ownerUserId"]) as conn:
         conn.execute(
             "INSERT INTO git_blog_shares(id,token,blog_id,article_slug,mode,password_hash,password_salt,password_version,expires_at,max_views,enabled,created_by_type,created_by_label,created_at,updated_at) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?,?)",
@@ -1220,9 +1176,10 @@ def create_share(blog_slug: str, article_slug: str, payload: dict[str, Any], use
     return _share_public(row)
 
 
+@storage.serialized
 def update_share(blog_id: str, share_id: str, payload: dict[str, Any], user: User) -> dict[str, Any]:
     _owner_blog(blog_id, user)
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         row = conn.execute("SELECT * FROM git_blog_shares WHERE id=? AND blog_id=?", (share_id, blog_id)).fetchone()
         if row is None:
             raise ToolboxError("SHARE_NOT_FOUND", "分享链接不存在", status_code=404)
@@ -1252,9 +1209,10 @@ def update_share(blog_id: str, share_id: str, payload: dict[str, Any], user: Use
     return _share_public(changed, views=views)
 
 
+@storage.serialized
 def delete_share(blog_id: str, share_id: str, user: User) -> None:
     _owner_blog(blog_id, user)
-    with _conn() as conn:
+    with _conn(user.id) as conn:
         conn.execute("DELETE FROM git_blog_share_unlocks WHERE share_id=?", (share_id,))
         conn.execute("DELETE FROM git_blog_share_visitors WHERE share_id=?", (share_id,))
         changed = conn.execute("DELETE FROM git_blog_shares WHERE id=? AND blog_id=?", (share_id, blog_id)).rowcount
@@ -1263,8 +1221,10 @@ def delete_share(blog_id: str, share_id: str, user: User) -> None:
         raise ToolboxError("SHARE_NOT_FOUND", "分享链接不存在", status_code=404)
 
 
+@storage.serialized
 def _share_row(token: str) -> tuple[sqlite3.Row, dict[str, Any]]:
-    with _conn() as conn:
+    owner_id = storage.find_owner("git_blog_shares", "token", token, error_code="SHARE_NOT_FOUND")
+    with _conn(owner_id) as conn:
         row = conn.execute("SELECT * FROM git_blog_shares WHERE token=?", (token,)).fetchone()
         blog_row = conn.execute("SELECT * FROM git_blog_blogs WHERE id=? AND enabled=1 AND current_commit<>''", (row["blog_id"],)).fetchone() if row else None
     if row is None or blog_row is None:
@@ -1280,6 +1240,7 @@ def _share_row(token: str) -> tuple[sqlite3.Row, dict[str, Any]]:
     return row, blog
 
 
+@storage.serialized
 def unlock_share(token: str, password: str, visitor_token: str) -> None:
     row, _blog = _share_row(token)
     if not row["password_hash"] or not visitor_token or not verify_password(password, row["password_salt"], row["password_hash"]):
@@ -1287,7 +1248,7 @@ def unlock_share(token: str, password: str, visitor_token: str) -> None:
     expiry = datetime.now(timezone.utc) + timedelta(days=BLOG_ACCESS_DAYS)
     if row["expires_at"]:
         expiry = min(expiry, datetime.fromisoformat(row["expires_at"]))
-    with _conn() as conn:
+    with _conn(_blog["ownerUserId"]) as conn:
         conn.execute(
             "INSERT INTO git_blog_share_unlocks(share_id,visitor_hash,password_version,expires_at) VALUES(?,?,?,?) "
             "ON CONFLICT(share_id,visitor_hash) DO UPDATE SET password_version=excluded.password_version,expires_at=excluded.expires_at",
@@ -1296,11 +1257,12 @@ def unlock_share(token: str, password: str, visitor_token: str) -> None:
         conn.commit()
 
 
+@storage.serialized
 def open_share(token: str, user: User | None, visitor_token: str, *, count_view: bool = True) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     row, blog = _share_row(token)
     visitor_hash = _visitor_hash(visitor_token)
     if row["password_hash"]:
-        with _conn() as conn:
+        with _conn(blog["ownerUserId"]) as conn:
             unlocked = conn.execute(
                 "SELECT 1 FROM git_blog_share_unlocks WHERE share_id=? AND visitor_hash=? AND password_version=? AND expires_at>?",
                 (row["id"], visitor_hash, row["password_version"], _now()),
@@ -1315,7 +1277,7 @@ def open_share(token: str, user: User | None, visitor_token: str, *, count_view:
     if count_view:
         if not visitor_hash:
             raise ToolboxError("VISITOR_REQUIRED", "无法建立浏览器访问标识", status_code=400)
-        with _conn() as conn:
+        with _conn(blog["ownerUserId"]) as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute("SELECT 1 FROM git_blog_share_visitors WHERE share_id=? AND visitor_hash=?", (row["id"], visitor_hash)).fetchone()
             if existing:
@@ -1330,20 +1292,26 @@ def open_share(token: str, user: User | None, visitor_token: str, *, count_view:
     return _share_public(row), blog, article
 
 
+@storage.serialized
 def public_blog(slug: str) -> dict[str,Any] | None:
-    with _conn() as conn: row=conn.execute("SELECT * FROM git_blog_blogs WHERE slug=? AND enabled=1 AND current_commit<>''",(slug,)).fetchone()
+    owner_id = storage.lookup_owner("git_blog_blogs", "slug", slug)
+    if owner_id is None:
+        return None
+    with _conn(owner_id) as conn:
+        row=conn.execute("SELECT * FROM git_blog_blogs WHERE slug=? AND enabled=1 AND current_commit<>''",(slug,)).fetchone()
     if row is None: return None
     owner=next((u for u in list_users() if u.id==row["owner_user_id"] and not u.disabled),None)
     return _row(row) if owner and can_access_tool(TOOL_ID,owner) else None
 
 
+@storage.serialized
 def public_articles(blog_id:str, *, page:int=1, tag:str="", query:str="", path_prefix:str="") -> tuple[list[dict[str,Any]],int]:
     where=["blog_id=?"]; args:list[Any]=[blog_id]
     if tag: where.append("tags_json LIKE ?"); args.append(f'%"{tag}"%')
     if query: where.append("(title LIKE ? OR summary LIKE ? OR plain_text LIKE ?)"); args.extend([f"%{query}%"]*3)
     if path_prefix: where.append("source_path LIKE ?"); args.append(f"{path_prefix.rstrip('/')}%")
     clause=" AND ".join(where)
-    with _conn() as conn:
+    with _blog_conn(blog_id) as conn:
         total=conn.execute(f"SELECT COUNT(*) FROM git_blog_articles WHERE {clause}",args).fetchone()[0]
         rows=conn.execute(f"SELECT * FROM git_blog_articles WHERE {clause} ORDER BY published_at DESC LIMIT 50 OFFSET ?",[ *args,max(0,page-1)*50]).fetchall()
     return [_article(row) for row in rows],total
@@ -1353,27 +1321,31 @@ def _article(row:sqlite3.Row)->dict[str,Any]:
     value=dict(row); value["tags"]=json.loads(value.pop("tags_json")); value["publishedAt"]=value.pop("published_at"); value["updatedAt"]=value.pop("updated_at"); value["sourcePath"]=value.pop("source_path"); value["coverPath"]=value.pop("cover_path"); return value
 
 
+@storage.serialized
 def public_article(blog_id:str, slug:str)->dict[str,Any]|None:
-    with _conn() as conn: row=conn.execute("SELECT * FROM git_blog_articles WHERE blog_id=? AND slug=?",(blog_id,slug)).fetchone()
+    with _blog_conn(blog_id) as conn: row=conn.execute("SELECT * FROM git_blog_articles WHERE blog_id=? AND slug=?",(blog_id,slug)).fetchone()
     return _article(row) if row else None
 
 
+@storage.serialized
 def public_tags(blog_id:str)->list[str]:
-    with _conn() as conn: rows=conn.execute("SELECT tags_json FROM git_blog_articles WHERE blog_id=?",(blog_id,)).fetchall()
+    with _blog_conn(blog_id) as conn: rows=conn.execute("SELECT tags_json FROM git_blog_articles WHERE blog_id=?",(blog_id,)).fetchall()
     return sorted({tag for row in rows for tag in json.loads(row["tags_json"])},key=str.lower)
 
 
+@storage.serialized
 def public_tag_counts(blog_id: str) -> list[dict[str, Any]]:
     counts: dict[str, int] = {}
-    with _conn() as conn: rows = conn.execute("SELECT tags_json FROM git_blog_articles WHERE blog_id=?", (blog_id,)).fetchall()
+    with _blog_conn(blog_id) as conn: rows = conn.execute("SELECT tags_json FROM git_blog_articles WHERE blog_id=?", (blog_id,)).fetchall()
     for row in rows:
         for tag in json.loads(row["tags_json"]): counts[tag] = counts.get(tag, 0) + 1
     return [{"tag": tag, "count": counts[tag]} for tag in sorted(counts, key=str.lower)]
 
 
+@storage.serialized
 def public_directory(blog_id: str) -> dict[str, Any]:
     root: dict[str, Any] = {"name": "", "children": {}, "article": None}
-    with _conn() as conn: rows = conn.execute("SELECT source_path,slug,title FROM git_blog_articles WHERE blog_id=? ORDER BY source_path", (blog_id,)).fetchall()
+    with _blog_conn(blog_id) as conn: rows = conn.execute("SELECT source_path,slug,title FROM git_blog_articles WHERE blog_id=? ORDER BY source_path", (blog_id,)).fetchall()
     for row in rows:
         node = root
         parts = PurePosixPath(row["source_path"]).with_suffix("").parts
@@ -1385,9 +1357,12 @@ def public_directory(blog_id: str) -> dict[str, Any]:
     return serialise(root)
 
 
-def template_dir(blog_id: str) -> Path: return _root() / "templates" / blog_id
+@storage.serialized
+def template_dir(blog_id: str) -> Path:
+    return storage.user_root(storage.find_owner("git_blog_blogs", "id", blog_id)) / "files" / "templates" / blog_id
 
 
+@storage.exclusive
 def save_template(blog_id: str, archive: Any, user: User) -> None:
     blog = _owner_blog(blog_id, user)
     raw = archive.file.read(MAX_TEMPLATE_BYTES + 1)
@@ -1398,7 +1373,7 @@ def save_template(blog_id: str, archive: Any, user: User) -> None:
     if len(entries) > MAX_TEMPLATE_FILES: raise ToolboxError("TEMPLATE_TOO_MANY_FILES", "模板文件数量超过限制", status_code=400)
     allowed = {".css", ".woff", ".woff2", ".ttf", ".otf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}
     if not any(PurePosixPath(entry.filename).suffix.lower() == ".css" for entry in entries): raise ToolboxError("INVALID_TEMPLATE", "模板包必须包含 CSS 文件", status_code=400)
-    target = template_dir(blog_id); temporary = Path(tempfile.mkdtemp(prefix="git-blog-template-", dir=_root()))
+    target = template_dir(blog_id); temporary = Path(tempfile.mkdtemp(prefix="git-blog-template-", dir=storage.temp_dir(blog["owner_user_id"])))
     try:
         for entry in entries:
             path = PurePosixPath(entry.filename)
@@ -1407,20 +1382,27 @@ def save_template(blog_id: str, archive: Any, user: User) -> None:
             with bundle.open(entry) as source, output.open("wb") as destination: shutil.copyfileobj(source, destination)
         shutil.rmtree(target, ignore_errors=True); target.parent.mkdir(parents=True, exist_ok=True); shutil.move(str(temporary), str(target))
         config = _normalise_config(json.loads(blog["config_json"])); config["site"]["customTemplate"] = True
-        with _conn() as conn: conn.execute("UPDATE git_blog_blogs SET config_json=?,updated_at=? WHERE id=?", (json.dumps(config, ensure_ascii=False), _now(), blog_id)); conn.commit()
+        with _conn(user.id) as conn: conn.execute("UPDATE git_blog_blogs SET config_json=?,updated_at=? WHERE id=?", (json.dumps(config, ensure_ascii=False), _now(), blog_id)); conn.commit()
     except Exception:
         shutil.rmtree(temporary, ignore_errors=True); raise
 
 
+@storage.exclusive
 def delete_template(blog_id: str, user: User) -> None:
     blog = _owner_blog(blog_id, user); shutil.rmtree(template_dir(blog_id), ignore_errors=True)
     config = _normalise_config(json.loads(blog["config_json"])); config["site"]["customTemplate"] = False
-    with _conn() as conn: conn.execute("UPDATE git_blog_blogs SET config_json=?,updated_at=? WHERE id=?", (json.dumps(config, ensure_ascii=False), _now(), blog_id)); conn.commit()
+    with _conn(user.id) as conn: conn.execute("UPDATE git_blog_blogs SET config_json=?,updated_at=? WHERE id=?", (json.dumps(config, ensure_ascii=False), _now(), blog_id)); conn.commit()
 
 
+@storage.serialized
 def public_asset(blog:dict[str,Any], path:str)->Path|None:
     cleaned=path.lstrip("/")
-    with _conn() as conn: allowed=conn.execute("SELECT 1 FROM git_blog_assets WHERE blog_id=? AND path=?",(blog["id"],cleaned)).fetchone()
+    with _conn(blog["ownerUserId"]) as conn: allowed=conn.execute("SELECT 1 FROM git_blog_assets WHERE blog_id=? AND path=?",(blog["id"],cleaned)).fetchone()
     candidate=(_snapshot_dir(blog["id"],blog["currentCommit"])/blog["contentRoot"]/cleaned).resolve()
     root=_snapshot_dir(blog["id"],blog["currentCommit"]).resolve()
     return candidate if allowed and candidate.is_file() and root in candidate.parents else None
+
+
+# Register categories when the tool is loaded, before settings APIs are used.
+from tools.git_blog.backend.cleanup import register_categories
+register_categories()

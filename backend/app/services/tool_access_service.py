@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import shutil
+import functools
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,22 @@ from backend.app.services.auth_service import User, list_users
 TOOL_TABLE_PREFIXES: dict[str, tuple[str, ...]] = {
     "docker_manager": ("docker_",),
 }
+_STORAGE_LOCKS = {}
+
+
+def register_tool_storage_lock(tool_id, lock_factory):
+    """Coordinate whole-directory deletion with a tool's active writers."""
+    _STORAGE_LOCKS[tool_id] = lock_factory
+
+
+def _locked_tool_storage(function):
+    @functools.wraps(function)
+    def wrapped(tool, *args, **kwargs):
+        tool_id = tool if isinstance(tool, str) else tool.tool_id
+        factory = _STORAGE_LOCKS.get(tool_id, nullcontext)
+        with factory():
+            return function(tool, *args, **kwargs)
+    return wrapped
 
 
 def now_iso() -> str:
@@ -145,6 +163,7 @@ def update_tool_access(tool_id: str, global_public: bool, allowed_user_ids: list
     }
 
 
+@_locked_tool_storage
 def clear_tool_storage(tool: RegisteredTool) -> dict[str, Any]:
     """Clear ALL data for a tool: platform DB tables + per-user DB files + file storage.
 
@@ -163,6 +182,7 @@ def clear_tool_storage(tool: RegisteredTool) -> dict[str, Any]:
     }
 
 
+@_locked_tool_storage
 def clear_user_tool_storage(tool_id: str, user_id: str) -> dict[str, Any]:
     """Clear file storage for a specific user+tool combination.
 
@@ -186,12 +206,14 @@ def clear_user_storage(user_id: str) -> dict[str, Any]:
             if not _is_within_storage(resolved, settings.storage_dir.resolve()):
                 continue
             label = str(resolved)
-            if resolved.is_dir():
-                shutil.rmtree(resolved)
-                removed_paths.append(label)
-            elif resolved.exists():
-                resolved.unlink()
-                removed_paths.append(label)
+            factory = _STORAGE_LOCKS.get(child.name, nullcontext)
+            with factory():
+                if resolved.is_dir():
+                    shutil.rmtree(resolved)
+                    removed_paths.append(label)
+                elif resolved.exists():
+                    resolved.unlink()
+                    removed_paths.append(label)
     return {"userId": user_id, "droppedTables": [], "removedPaths": removed_paths}
 
 
@@ -371,7 +393,17 @@ def _remove_tool_paths(tool_id: str) -> list[str]:
         if not _is_within_storage(resolved, settings.storage_dir.resolve()):
             continue
         if resolved.is_dir():
-            shutil.rmtree(resolved)
+            # Never unlink an actively held coordination lock: another worker
+            # would then lock a new inode and bypass the current writer.
+            if tool_id in _STORAGE_LOCKS and (resolved / ".storage.lock").exists():
+                for child in resolved.iterdir():
+                    if child.name not in {".storage.lock", ".sync.lock"}:
+                        if child.is_dir() and not child.is_symlink():
+                            shutil.rmtree(child)
+                        else:
+                            child.unlink()
+            else:
+                shutil.rmtree(resolved)
             removed.append(str(resolved))
         elif resolved.exists():
             resolved.unlink()

@@ -30,16 +30,27 @@ def connection_context() -> Iterator[sqlite3.Connection]:
 # Per-user per-tool database connections
 # ============================================================
 
+def get_user_tool_data_dir(user_id: str, tool_id: str, *, create: bool = True) -> Path:
+    """Resolve a user-owned tool directory for requests and background jobs."""
+    if not user_id or user_id in {".", ".."} or "/" in user_id or "\\" in user_id:
+        raise ValueError("Invalid user id")
+    safe_tool_id = tool_id.replace("/", "_").replace("\\", "_")
+    root = get_settings().storage_dir / "user_data" / user_id / "tools" / safe_tool_id
+    expected = get_settings().storage_dir.resolve() / "user_data" / user_id / "tools" / safe_tool_id
+    if root.resolve() != expected:
+        raise ValueError("Tool directory escapes user storage")
+    if create:
+        root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
 def get_user_tool_db_path(user_id: str, tool_id: str) -> Path:
     """Return the path to a user's per-tool SQLite database.
 
     The database file lives at ``storage/user_data/<user_id>/tools/<tool_id>/data.db``
     so that all user-specific data stays within the user's folder.
     """
-    safe_tool_id = tool_id.replace("/", "_").replace("\\", "_")
-    path = get_settings().storage_dir / "user_data" / user_id / "tools" / safe_tool_id / "data.db"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path
+    return get_user_tool_data_dir(user_id, tool_id) / "data.db"
 
 
 def get_user_tool_connection(user_id: str, tool_id: str) -> sqlite3.Connection:

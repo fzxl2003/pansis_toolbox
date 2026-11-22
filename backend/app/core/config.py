@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from functools import lru_cache
 from pathlib import Path
 
@@ -11,6 +13,7 @@ class Settings(BaseSettings):
     tools_dir: Path = Path("tools")
     frontend_dist_dir: Path = Path("frontend/dist")
     storage_dir: Path = Path("storage")
+    git_blog_migration_backup_dir: Path | None = None
     platform_db_path: Path = Path("storage/data/platform.db")
     widget_layout_path: Path = Path("storage/data/widget_layout.json")
     frontend_origin: str = "http://localhost:5173"

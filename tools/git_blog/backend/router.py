@@ -7,7 +7,32 @@ from backend.app.core.security import require_user
 from tools.git_blog.backend import public, service
 
 router=APIRouter()
-mount_extra=public.mount_extra
+
+
+def mount_extra(app):
+    public.mount_extra(app)
+
+    def migrate_user_storage():
+        import logging
+        from tools.git_blog.backend import storage
+        from tools.git_blog.backend.migrate_legacy import migrate_legacy
+
+        if not (storage.legacy_root() / "data.db").exists():
+            return
+        settings = storage.get_settings()
+        root = settings.storage_dir.resolve()
+        backups = settings.git_blog_migration_backup_dir or root.parent / (root.name + "-migration-backups") / "git_blog"
+        try:
+            result = migrate_legacy(backup_dir=backups, delete_legacy=True, archive_orphans=True)
+            logging.getLogger(__name__).info(
+                "Git blog storage migration: %s; orphan rows removed: %s; backup: %s",
+                result["status"], result.get("orphanRows", {}), result.get("backup"),
+            )
+        except Exception:
+            # Other tools can start; Git blog entry points return a specific 503.
+            logging.getLogger(__name__).exception("Git blog migration failed; legacy data retained and Git blog access blocked")
+
+    app.router.add_event_handler("startup", migrate_user_storage)
 
 class BlogPayload(BaseModel):
     name:str=""; slug:str; repoUrl:str; branch:str="main"; contentRoot:str=""; syncIntervalMinutes:int=15

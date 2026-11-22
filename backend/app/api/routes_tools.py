@@ -14,6 +14,7 @@ from backend.app.services.tool_access_service import (
     update_tool_access,
 )
 from backend.app.services.tool_service import get_tool, list_tools
+from backend.app.services.storage_snapshot_service import get_storage_directory_snapshot
 
 router = APIRouter()
 
@@ -78,6 +79,18 @@ def save_tool_access(request: Request, tool_id: str, payload: ToolAccessPayload)
 def storage_usage_route(request: Request) -> dict:
     require_admin(request)
     return get_storage_usage(tool_registry.all())
+
+
+@router.get("/tools-admin/storage-snapshot")
+def storage_snapshot_route(request: Request) -> dict:
+    require_admin(request)
+    return get_storage_directory_snapshot()
+
+
+@router.post("/tools-admin/storage-snapshot")
+def refresh_storage_snapshot_route(request: Request) -> dict:
+    require_admin(request)
+    return get_storage_directory_snapshot(refresh=True)
 
 
 @router.delete("/tools-admin/users/{user_id}/storage")

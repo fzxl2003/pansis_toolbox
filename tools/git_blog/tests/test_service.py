@@ -20,7 +20,6 @@ def owner() -> User:
 
 @pytest.fixture
 def isolated_storage(monkeypatch: pytest.MonkeyPatch, tmp_path):
-    monkeypatch.setattr(service, "_root", lambda: tmp_path)
     return tmp_path
 
 
@@ -58,7 +57,7 @@ def test_blog_crud_is_owner_isolated(isolated_storage, owner: User) -> None:
 
 
 def _publish_test_article(blog: dict, slug: str = "guide/intro", title: str = "Intro") -> None:
-    with service._conn() as conn:
+    with service._blog_conn(blog["id"]) as conn:
         conn.execute("UPDATE git_blog_blogs SET current_commit=? WHERE id=?", ("a" * 40, blog["id"]))
         conn.execute(
             "INSERT INTO git_blog_articles(blog_id,slug,source_path,title,summary,author,published_at,updated_at,tags_json,html,plain_text) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -247,7 +246,7 @@ def test_sync_skips_clone_when_remote_commit_is_current(monkeypatch: pytest.Monk
     blog = service.create_blog({"slug": "current", "repoUrl": "https://github.com/acme/docs"}, owner)
     commit = "a" * 40
     service._snapshot_dir(blog["id"], commit).mkdir(parents=True)
-    with service._conn() as conn:
+    with service._blog_conn(blog["id"]) as conn:
         conn.execute("UPDATE git_blog_blogs SET current_commit=? WHERE id=?", (commit, blog["id"]))
         row = conn.execute("SELECT * FROM git_blog_blogs WHERE id=?", (blog["id"],)).fetchone()
         conn.execute("UPDATE git_blog_blogs SET render_fingerprint=? WHERE id=?", (service._render_fingerprint(row), blog["id"]))
@@ -273,7 +272,7 @@ def test_sync_skips_clone_when_remote_commit_is_current(monkeypatch: pytest.Monk
 def test_sync_clones_when_remote_commit_changed(monkeypatch: pytest.MonkeyPatch, isolated_storage, owner: User) -> None:
     blog = service.create_blog({"slug": "changed", "repoUrl": "https://github.com/acme/docs"}, owner)
     old_commit, new_commit = "a" * 40, "b" * 40
-    with service._conn() as conn:
+    with service._blog_conn(blog["id"]) as conn:
         conn.execute("UPDATE git_blog_blogs SET current_commit=? WHERE id=?", (old_commit, blog["id"]))
         conn.commit()
     calls: list[list[str]] = []
@@ -311,7 +310,7 @@ def test_config_change_rebuilds_current_snapshot_without_clone_when_auto_sync_is
     )
     commit = "c" * 40
     service._snapshot_dir(blog["id"], commit).mkdir(parents=True)
-    with service._conn() as conn:
+    with service._blog_conn(blog["id"]) as conn:
         conn.execute("UPDATE git_blog_blogs SET current_commit=?,sync_status='success' WHERE id=?", (commit, blog["id"]))
         row = conn.execute("SELECT * FROM git_blog_blogs WHERE id=?", (blog["id"],)).fetchone()
         conn.execute("UPDATE git_blog_blogs SET render_fingerprint=? WHERE id=?", (service._render_fingerprint(row), blog["id"]))
@@ -392,7 +391,7 @@ def test_blog_rejects_another_users_custom_theme(isolated_storage, owner: User) 
 def test_snapshot_retention_keeps_only_the_latest_five(isolated_storage, owner: User) -> None:
     blog = service.create_blog({"slug": "snapshots", "repoUrl": "https://github.com/acme/docs"}, owner)
     commits = [str(index) * 40 for index in range(6)]
-    with service._conn() as conn:
+    with service._blog_conn(blog["id"]) as conn:
         for index, commit in enumerate(commits):
             service._snapshot_dir(blog["id"], commit).mkdir(parents=True)
             conn.execute(
@@ -416,7 +415,7 @@ def test_rollback_reindexes_snapshot_and_disables_auto_sync(monkeypatch: pytest.
     snapshot = service._snapshot_dir(blog["id"], commit)
     snapshot.mkdir(parents=True)
     (snapshot / "post.md").write_text("# Restored post\n\nA sufficiently long paragraph that can be used as an article summary after rollback.", encoding="utf-8")
-    with service._conn() as conn:
+    with service._blog_conn(blog["id"]) as conn:
         conn.execute(
             "INSERT INTO git_blog_snapshots(blog_id,commit_hash,created_at) VALUES(?,?,?)",
             (blog["id"], commit, "2026-01-01T00:00:00+00:00"),
@@ -453,7 +452,7 @@ def test_manual_sync_still_queues_when_auto_sync_is_disabled(monkeypatch: pytest
 
 def test_sync_due_does_not_restart_an_active_phase(monkeypatch: pytest.MonkeyPatch, isolated_storage, owner: User) -> None:
     blog = service.create_blog({"slug": "active-sync", "repoUrl": "https://github.com/acme/docs"}, owner)
-    with service._conn() as conn:
+    with service._blog_conn(blog["id"]) as conn:
         conn.execute("UPDATE git_blog_blogs SET sync_status='syncing_rendering' WHERE id=?", (blog["id"],))
         conn.commit()
     synced: list[str] = []
@@ -474,7 +473,7 @@ def test_article_slug_rejects_path_traversal() -> None:
 
 def test_public_directory_and_tag_counts_use_only_indexed_articles(isolated_storage, owner: User) -> None:
     blog = service.create_blog({"slug": "docs", "repoUrl": "https://github.com/acme/docs"}, owner)
-    with service._conn() as conn:
+    with service._blog_conn(blog["id"]) as conn:
         conn.executemany(
             "INSERT INTO git_blog_articles(blog_id,slug,source_path,title,summary,author,published_at,updated_at,tags_json,html,plain_text) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             [(blog["id"], "guide/install", "guide/install.md", "Install", "", "", "2026-01-02", "", '["guide", "setup"]', "", ""), (blog["id"], "readme", "README.md", "Readme", "", "", "2026-01-01", "", '["guide"]', "", "")],

@@ -19,6 +19,7 @@ storage/outputs/*
 storage/temp/*
 storage/web_proxy/
 storage/user_data/
+storage-migration-backups/
 storage/data/platform.db
 storage/data/widget_layout.json
 storage/data/tools/

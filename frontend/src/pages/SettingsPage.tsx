@@ -11,6 +11,7 @@ import {
   Lock,
   Mail,
   Plus,
+  RefreshCw,
   Server,
   Shield,
   ShieldCheck,
@@ -34,11 +35,14 @@ import { createSshServer, deleteSshServer, fetchEmailConfig, fetchSshServers, sa
 import {
   fetchMyStorage,
   fetchStorageUsage,
+  fetchStorageDirectorySnapshot,
+  refreshStorageDirectorySnapshot,
   fetchToolAccess,
   saveToolAccess,
   type MyStorage,
   type StorageUsage,
   type StorageUsageUser,
+  type StorageDirectorySnapshot,
   type ToolAccessItem,
 } from '../api/tools';
 import {
@@ -641,10 +645,25 @@ function ToolDataTab({
   onSuccess: (msg: string) => void;
 }) {
   const [usage, setUsage] = useState<StorageUsage | null>(null);
+  const [directorySnapshot, setDirectorySnapshot] = useState<StorageDirectorySnapshot | null>(null);
+  const [snapshotLoading, setSnapshotLoading] = useState(false);
 
   useEffect(() => {
     void loadUsage();
+    void loadDirectorySnapshot();
   }, []);
+
+  async function loadDirectorySnapshot(refresh = false) {
+    setSnapshotLoading(true);
+    try {
+      const data = await (refresh ? refreshStorageDirectorySnapshot() : fetchStorageDirectorySnapshot());
+      setDirectorySnapshot(data);
+    } catch (err) {
+      onError(err, '获取 storage 目录占用失败');
+    } finally {
+      setSnapshotLoading(false);
+    }
+  }
 
   async function loadUsage() {
     try {
@@ -674,6 +693,15 @@ function ToolDataTab({
             <small>总占用</small>
             <strong>{usage ? formatBytes(usage.grandTotal) : '...'}</strong>
           </div>
+          <div className="storage-summary-item">
+            <div className="settings-storage-snapshot-heading">
+              <small>storage 目录总占用</small>
+              <button className="chip" type="button" aria-label="刷新 storage 目录总占用" disabled={snapshotLoading} onClick={() => void loadDirectorySnapshot(true)}>
+                <RefreshCw size={13} />{snapshotLoading ? '刷新中…' : '刷新'}
+              </button>
+            </div>
+            <strong>{directorySnapshot ? formatBytes(directorySnapshot.totalBytes) : snapshotLoading ? '...' : '—'}</strong>
+          </div>
         </div>
       </section>
 
@@ -684,6 +712,7 @@ function ToolDataTab({
         storageMap={storageMap}
         totalBytes={usage?.grandTotal ?? 0}
         users={users}
+        storageMatrix={usage?.matrix}
         onAfterDelete={loadUsage}
       />
     </>
@@ -1189,6 +1218,7 @@ function DataCleanupPanel({
   storageMap,
   totalBytes,
   users,
+  storageMatrix,
   onAfterDelete,
 }: {
   onError: (err: unknown, fallback: string) => void;
@@ -1198,6 +1228,7 @@ function DataCleanupPanel({
   storageMap: Record<string, number>;
   totalBytes: number;
   users?: StorageUsageUser[];
+  storageMatrix?: StorageUsage['matrix'];
   onAfterDelete?: () => void | Promise<void>;
 }) {
   const ALL_USERS = '__all__';
@@ -1220,6 +1251,17 @@ function DataCleanupPanel({
   const targetUserId = isAdminMode
     ? (selectedUser === ALL_USERS ? null : selectedUser)
     : personalAdminId ?? null;
+
+  const scopedStorageMap = useMemo(() => {
+    if (!isAdminMode || selectedUser === ALL_USERS) return storageMap;
+    const map: Record<string, number> = {};
+    storageMatrix?.filter((entry) => entry.userId === selectedUser)
+      .forEach((entry) => { map[entry.toolId] = entry.bytes; });
+    return map;
+  }, [isAdminMode, selectedUser, storageMap, storageMatrix]);
+  const scopedTotalBytes = isAdminMode && selectedUser !== ALL_USERS
+    ? Object.values(scopedStorageMap).reduce((sum, bytes) => sum + bytes, 0)
+    : totalBytes;
 
   useEffect(() => {
     void loadCategories();
@@ -1517,7 +1559,7 @@ function DataCleanupPanel({
     <section className="panel">
       <div className="result-header">
         <span><Clock size={17} />数据清理</span>
-        <small className="muted">总占用 {formatBytes(totalBytes)}</small>
+        <small className="muted">总占用 {formatBytes(scopedTotalBytes)}</small>
       </div>
       <div className="admin-notice" style={{ marginBottom: '12px' }}>
         <Shield size={14} />
@@ -1568,10 +1610,10 @@ function DataCleanupPanel({
               segments={tools.map((tool, index) => ({
                 id: tool.toolId,
                 label: tool.toolName,
-                value: storageMap[tool.toolId] ?? 0,
+                value: scopedStorageMap[tool.toolId] ?? 0,
                 color: DONUT_COLORS[index % DONUT_COLORS.length],
               }))}
-              centerValue={formatBytes(totalBytes)}
+              centerValue={formatBytes(scopedTotalBytes)}
               centerTitle="总占用"
               selectedId={selectedToolData?.toolId}
               selectionDisabled={scopeLocked}
@@ -1617,7 +1659,7 @@ function DataCleanupPanel({
                   <div className="admin-notice" style={{ marginBottom: '12px' }}>
                     <Shield size={14} />
                     <span>
-                      所选时间范围内共 <strong>{countLoading ? '...' : `${allToolsSelectedTotal} 条`}</strong> 记录将被删除（总占用 {formatBytes(totalBytes)}）。
+                      所选时间范围内共 <strong>{countLoading ? '...' : `${allToolsSelectedTotal} 条`}</strong> 记录将被删除（总占用 {formatBytes(scopedTotalBytes)}）。
                     </span>
                   </div>
                 )}
@@ -1632,7 +1674,7 @@ function DataCleanupPanel({
                   <>
                     <div className="responsive-row between" style={{ marginBottom: '8px' }}>
                       <strong>{selectedToolData.toolName}</strong>
-                      <small className="muted">占用 {formatBytes(storageMap[selectedToolData.toolId] ?? 0)}</small>
+                      <small className="muted">占用 {formatBytes(scopedStorageMap[selectedToolData.toolId] ?? 0)}</small>
                     </div>
 
                     {/* Category checkboxes */}

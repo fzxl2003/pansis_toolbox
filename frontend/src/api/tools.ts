@@ -116,6 +116,16 @@ export function fetchStorageUsage() {
   return apiGet<StorageUsage>('/api/tools-admin/storage-usage');
 }
 
+export type StorageDirectorySnapshot = { totalBytes: number };
+
+export function fetchStorageDirectorySnapshot() {
+  return apiGet<StorageDirectorySnapshot>('/api/tools-admin/storage-snapshot');
+}
+
+export function refreshStorageDirectorySnapshot() {
+  return apiPost<StorageDirectorySnapshot>('/api/tools-admin/storage-snapshot', {});
+}
+
 export type MyStorageTool = {
   toolId: string;
   toolName: string;

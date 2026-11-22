@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from backend.app.core.config import get_settings
 from backend.app.core.errors import ToolboxError
@@ -74,6 +74,16 @@ class DataCategory:
 
 # Global registry: tool_id -> list of categories
 _TOOL_CATEGORIES: dict[str, list[DataCategory]] = {}
+_USER_DATA_HANDLERS: dict[str, Callable[..., Any]] = {}
+
+
+def register_user_data_handler(tool_id: str, handler: Callable[..., Any]) -> None:
+    """Override per-user count/delete for tools with files or derived state.
+
+    The framework still resolves categories, cascades, dates and user scope.
+    The handler must keep its count and delete selection identical.
+    """
+    _USER_DATA_HANDLERS[tool_id] = handler
 
 
 def register_tool_categories(tool_id: str, categories: list[DataCategory]) -> None:
@@ -260,6 +270,8 @@ def _delete_user_tool_data(
     after_date: str | None = None,
 ) -> dict[str, dict[str, int]]:
     """Delete rows from a single user's per-tool database."""
+    if tool_id in _USER_DATA_HANDLERS:
+        return _USER_DATA_HANDLERS[tool_id]("delete", user_id, categories, before_date, after_date)
     result: dict[str, dict[str, int]] = {}
     if not get_user_tool_db_path(user_id, tool_id).exists():
         return result
@@ -526,6 +538,8 @@ def _count_user_tool_data(
     after_date: str | None = None,
 ) -> int:
     """Count matching rows from a single user's per-tool database."""
+    if tool_id in _USER_DATA_HANDLERS:
+        return _USER_DATA_HANDLERS[tool_id]("count", user_id, categories, before_date, after_date)
     total = 0
     if not get_user_tool_db_path(user_id, tool_id).exists():
         return 0

@@ -33,11 +33,10 @@ def require_admin(request: Request) -> User:
 
 
 def require_user_tool_data_dir(request: Request, tool_id: str) -> Path:
+    from backend.app.db.database import get_user_tool_data_dir
+
     user = require_user(request)
-    safe_tool_id = tool_id.replace("/", "_").replace("\\", "_")
-    path = get_settings().storage_dir / "user_data" / user.id / "tools" / safe_tool_id
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return get_user_tool_data_dir(user.id, tool_id)
 
 
 def get_current_user_id(request: Request) -> str:

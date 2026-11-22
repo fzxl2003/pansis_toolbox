@@ -12,12 +12,14 @@ services:
       DEFAULT_ADMIN_USERNAME: ${DEFAULT_ADMIN_USERNAME:-admin}
       DEFAULT_ADMIN_PASSWORD: ${DEFAULT_ADMIN_PASSWORD:-admin123}
       STORAGE_DIR: /app/storage
+      GIT_BLOG_MIGRATION_BACKUP_DIR: /app/storage-migration-backups/git_blog
       TOOLS_DIR: /app/tools
       FRONTEND_DIST_DIR: /app/frontend/dist
       PLATFORM_DB_PATH: /app/storage/data/platform.db
       WIDGET_LAYOUT_PATH: /app/storage/data/widget_layout.json
     volumes:
       - pansis-toolbox-storage:/app/storage
+      - pansis-toolbox-migration-backups:/app/storage-migration-backups
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).read()"]
       interval: 30s
@@ -27,3 +29,4 @@ services:
 
 volumes:
   pansis-toolbox-storage:
+  pansis-toolbox-migration-backups:

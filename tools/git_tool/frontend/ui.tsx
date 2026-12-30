@@ -18,7 +18,7 @@ export function Modal({
   onClose: () => void;
   children: ReactNode;
   footer?: ReactNode;
-  size?: 'normal' | 'compact' | 'wide';
+  size?: 'normal' | 'compact' | 'wide' | 'diff';
   nested?: boolean;
 }) {
   useEffect(() => {
@@ -31,7 +31,7 @@ export function Modal({
 
   return (
     <div
-      className={`gt-modal-backdrop${nested ? ' gt-nested-backdrop' : ''}`}
+      className={`gt-modal-backdrop${nested ? ' gt-nested-backdrop' : ''}${size === 'diff' ? ' gt-modal-backdrop-diff' : ''}`}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}

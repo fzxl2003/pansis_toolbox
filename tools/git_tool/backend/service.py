@@ -1260,11 +1260,18 @@ def get_commit(user: User, repo_id: str, sha: str) -> dict[str, Any]:
             ["show", "--name-status", "--format=", "-M", sha],
             max_output=MAX_OUTPUT,
         )
+        numstat_result = _run_git(
+            tr,
+            repo["repo_path"],
+            ["show", "--numstat", "--format=", "-M", "-z", sha],
+            max_output=MAX_OUTPUT,
+        )
         diff_result = _run_git(tr, repo["repo_path"], ["show", "--format=", "--no-color", "--no-ext-diff", "-M", sha], max_output=MAX_DIFF_SIZE)
     parts = detail.out.split("\x1f")
     if len(parts) < 8:
         raise ToolboxError("COMMIT_NOT_FOUND", "提交不存在", status_code=404, tool_id=TOOL_ID)
-    files: list[dict[str, str]] = []
+    file_stats = _parse_numstat_z(numstat_result.out)
+    files: list[dict[str, Any]] = []
     for line in files_result.out.splitlines():
         if not line.strip():
             continue
@@ -1272,9 +1279,14 @@ def get_commit(user: User, repo_id: str, sha: str) -> dict[str, Any]:
         if len(pieces) >= 2:
             status = pieces[0]
             if status.startswith(("R", "C")) and len(pieces) >= 3:
-                files.append({"status": status, "path": pieces[2], "oldPath": pieces[1]})
+                entry: dict[str, Any] = {"status": status, "path": pieces[2], "oldPath": pieces[1]}
             else:
-                files.append({"status": status, "path": pieces[1]})
+                entry = {"status": status, "path": pieces[1]}
+            stats = file_stats.get(entry["path"]) or file_stats.get(entry.get("oldPath", ""), (None, None))
+            entry["additions"], entry["deletions"] = stats
+            files.append(entry)
+    additions = sum(item["additions"] for item in files if item["additions"] is not None)
+    deletions = sum(item["deletions"] for item in files if item["deletions"] is not None)
     return {
         "sha": parts[0],
         "shortSha": parts[1],
@@ -1285,9 +1297,185 @@ def get_commit(user: User, repo_id: str, sha: str) -> dict[str, Any]:
         "refs": [item.strip() for item in parts[6].split(",") if item.strip()],
         "message": parts[7].strip(),
         "files": files,
+        "additions": additions,
+        "deletions": deletions,
         "diff": diff_result.out,
         "diffTruncated": diff_result.truncated,
     }
+
+
+def _parse_numstat_z(output: str) -> dict[str, tuple[int | None, int | None]]:
+    stats: dict[str, tuple[int | None, int | None]] = {}
+    tokens = output.split("\0")
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if not token:
+            continue
+        parts = token.split("\t")
+        if len(parts) < 3:
+            continue
+        add_text, del_text, path = parts[0], parts[1], parts[2]
+        additions = int(add_text) if add_text.isdigit() else None
+        deletions = int(del_text) if del_text.isdigit() else None
+        if path:
+            stats[path] = (additions, deletions)
+        else:
+            # Rename/copy: followed by NUL-separated old path and new path.
+            old_path = tokens[index] if index < len(tokens) else ""
+            new_path = tokens[index + 1] if index + 1 < len(tokens) else ""
+            index += 2
+            if new_path:
+                stats[new_path] = (additions, deletions)
+            if old_path and old_path not in stats:
+                stats[old_path] = (additions, deletions)
+    return stats
+
+
+def commit_files_to_branch(
+    user: User,
+    repo_id: str,
+    *,
+    branch_ref: str,
+    base_sha: str,
+    message: str,
+    files: list[dict[str, str]],
+    push: bool = False,
+) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    branch_ref = (branch_ref or "").strip()
+    if not branch_ref.startswith("refs/heads/"):
+        raise ToolboxError("INVALID_BRANCH", "只能提交到本地分支的最新提交", status_code=400, tool_id=TOOL_ID)
+    branch = _validate_branch_name(branch_ref[len("refs/heads/"):])
+    text = (message or "").strip()
+    if not text:
+        raise ToolboxError("INVALID_INPUT", "提交信息不能为空", status_code=400, tool_id=TOOL_ID)
+    if len(text) > 5000:
+        raise ToolboxError("INVALID_INPUT", "提交信息过长", status_code=400, tool_id=TOOL_ID)
+    base_sha = (base_sha or "").strip()
+    if not _SHA_RE.fullmatch(base_sha):
+        raise ToolboxError("INVALID_REF", "基准提交哈希不合法", status_code=400, tool_id=TOOL_ID)
+    normalized_files: list[tuple[str, str]] = []
+    seen_paths: set[str] = set()
+    if not files:
+        raise ToolboxError("INVALID_INPUT", "没有可提交的文件修改", status_code=400, tool_id=TOOL_ID)
+    if len(files) > 200:
+        raise ToolboxError("INVALID_INPUT", "一次最多提交 200 个文件", status_code=400, tool_id=TOOL_ID)
+    for item in files:
+        rel_path = _safe_rel_path(str(item.get("path") or ""))
+        content = item.get("content")
+        if not isinstance(content, str) or "\x00" in content:
+            raise ToolboxError("INVALID_FILE_CONTENT", "只支持修改文本文件", status_code=400, tool_id=TOOL_ID)
+        if len(content.encode("utf-8")) > MAX_FILE_SIZE:
+            raise ToolboxError("FILE_TOO_LARGE", f"文件内容超过 {MAX_FILE_SIZE // 1024} KiB 限制", status_code=400, tool_id=TOOL_ID)
+        if rel_path in seen_paths:
+            raise ToolboxError("INVALID_INPUT", f"文件重复：{rel_path}", status_code=400, tool_id=TOOL_ID)
+        seen_paths.add(rel_path)
+        normalized_files.append((rel_path, content))
+
+    pushed = False
+    push_error: str | None = None
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "commit-branch") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            status = _get_status(tr, repo["repo_path"])
+            if not status["detached"] and status["branch"] == branch:
+                raise ToolboxError(
+                    "CURRENT_BRANCH_EDIT",
+                    "当前分支的文件修改请直接保存到工作区，并在「变更」页提交",
+                    status_code=400,
+                    tool_id=TOOL_ID,
+                )
+            head_full = _run_git(tr, repo["repo_path"], ["rev-parse", f"refs/heads/{branch}"]).out.strip()
+            if not (head_full.startswith(base_sha) or base_sha.startswith(head_full)):
+                raise ToolboxError(
+                    "BRANCH_CHANGED",
+                    "目标分支的最新提交已发生变化，请刷新后重新编辑",
+                    status_code=409,
+                    tool_id=TOOL_ID,
+                )
+            old_tree = _run_git(tr, repo["repo_path"], ["rev-parse", f"{head_full}^{{tree}}"]).out.strip()
+            temp_dir = f"/tmp/{TEMP_PREFIX}{uuid.uuid4().hex}"
+            mkdir = _run_shell(tr, f"mkdir -p -- {_q(temp_dir)} && chmod 700 {_q(temp_dir)}")
+            if mkdir.code != 0:
+                raise ToolboxError("COMMIT_FAILED", "无法创建临时目录", status_code=502, tool_id=TOOL_ID)
+            index_path = posixpath.join(temp_dir, "index")
+            env = {"GIT_INDEX_FILE": index_path}
+            new_commit = ""
+            try:
+                _run_git(tr, repo["repo_path"], ["read-tree", branch_ref], env=env)
+                for idx, (rel_path, content) in enumerate(normalized_files):
+                    ls_result = _run_git(tr, repo["repo_path"], ["ls-tree", "-z", branch_ref, "--", rel_path], allow_fail=True)
+                    if ls_result.code != 0:
+                        raise _git_error(ls_result)
+                    entry = ls_result.out.split("\0")[0] if ls_result.out else ""
+                    if not entry:
+                        raise ToolboxError("FILE_NOT_FOUND", f"目标分支中不存在文件：{rel_path}", status_code=404, tool_id=TOOL_ID)
+                    meta = entry.split("\t", 1)[0]
+                    parts = meta.split()
+                    mode = parts[0] if parts else ""
+                    if mode not in {"100644", "100755"}:
+                        raise ToolboxError("UNSUPPORTED_FILE_TYPE", "只支持修改普通文本文件", status_code=400, tool_id=TOOL_ID)
+                    upload_path = posixpath.join(temp_dir, f"blob-{idx}")
+                    tr.write_bytes(upload_path, content.encode("utf-8"), 0o600)
+                    blob_result = _run_git(
+                        tr,
+                        repo["repo_path"],
+                        ["hash-object", "-w", "--no-filters", "--", upload_path],
+                    )
+                    blob_sha = blob_result.out.strip().splitlines()[-1]
+                    _run_git(
+                        tr,
+                        repo["repo_path"],
+                        ["update-index", "--add", "--cacheinfo", mode, blob_sha, rel_path],
+                        env=env,
+                    )
+                new_tree = _run_git(tr, repo["repo_path"], ["write-tree"], env=env).out.strip()
+                if new_tree == old_tree:
+                    raise ToolboxError("NO_CHANGES", "没有检测到文件改动", status_code=400, tool_id=TOOL_ID)
+                commit_result = _run_git(
+                    tr,
+                    repo["repo_path"],
+                    ["commit-tree", new_tree, "-p", head_full, "-m", text],
+                )
+                new_commit = commit_result.out.strip().splitlines()[-1]
+                update_result = _run_git(
+                    tr,
+                    repo["repo_path"],
+                    ["update-ref", branch_ref, new_commit, head_full],
+                    allow_fail=True,
+                )
+                if update_result.code != 0:
+                    raise ToolboxError("BRANCH_CHANGED", "提交时目标分支已被更新，请刷新后重试", status_code=409, tool_id=TOOL_ID)
+            finally:
+                _run_shell(tr, f"rm -rf -- {_q(temp_dir)}")
+            if push:
+                upstream = _run_git(
+                    tr,
+                    repo["repo_path"],
+                    ["for-each-ref", "--format=%(upstream:remotename)%1f%(upstream:remoteref)", branch_ref],
+                    allow_fail=True,
+                )
+                fields = upstream.out.strip().split("\x1f") if upstream.code == 0 else []
+                if len(fields) >= 2 and fields[0] and fields[1]:
+                    remote_name, remote_ref = fields[0], fields[1]
+                    with _deploy_key_file(tr, user, repo["deploy_key_id"]) as key_path:
+                        push_result = _run_git(
+                            tr,
+                            repo["repo_path"],
+                            ["push", remote_name, f"{branch_ref}:{remote_ref}"],
+                            timeout=NETWORK_TIMEOUT,
+                            key_path=key_path,
+                            allow_fail=True,
+                        )
+                    if push_result.code == 0:
+                        pushed = True
+                    else:
+                        push_error = _sanitize((push_result.err or push_result.out).strip() or "推送到远端失败")
+                else:
+                    push_error = "目标分支未设置跟踪分支"
+            audit["summary"] = f"{branch} ({len(normalized_files)} files) {new_commit[:10]}" + (" +push" if push else "")
+    return {"sha": new_commit, "branch": branch, "pushed": pushed, "pushError": push_error}
 
 
 def reset_repo(user: User, repo_id: str, *, ref: str, mode: str, confirmed: bool) -> dict[str, Any]:
@@ -1392,7 +1580,7 @@ def _list_branches_tr(tr: Any, repo_path: str) -> list[dict[str, Any]]:
         repo_path,
         [
             "for-each-ref",
-            "--format=%(refname)%1f%(refname:short)%1f%(objectname:short)%1f%(upstream:short)%1f%(upstream:track)%1f%(committerdate:iso-strict)%1f%(contents:subject)",
+            "--format=%(refname)%1f%(refname:short)%1f%(objectname)%1f%(objectname:short)%1f%(upstream:short)%1f%(upstream:track)%1f%(committerdate:iso-strict)%1f%(contents:subject)",
             "refs/heads",
             "refs/remotes",
         ],
@@ -1402,13 +1590,13 @@ def _list_branches_tr(tr: Any, repo_path: str) -> list[dict[str, Any]]:
     branches: list[dict[str, Any]] = []
     for line in result.out.splitlines():
         parts = line.split("\x1f")
-        if len(parts) < 7:
+        if len(parts) < 8:
             continue
         full_ref, name = parts[0], parts[1]
         if name.endswith("/HEAD") or full_ref.endswith("/HEAD"):
             continue
         remote = full_ref.startswith("refs/remotes/")
-        track = parts[4]
+        track = parts[5]
         ahead_match = re.search(r"ahead (\d+)", track)
         behind_match = re.search(r"behind (\d+)", track)
         branches.append(
@@ -1417,12 +1605,13 @@ def _list_branches_tr(tr: Any, repo_path: str) -> list[dict[str, Any]]:
                 "fullRef": full_ref,
                 "remote": remote,
                 "current": not remote and name == current,
-                "sha": parts[2],
-                "upstream": parts[3],
+                "sha": parts[3],
+                "fullSha": parts[2],
+                "upstream": parts[4],
                 "ahead": int(ahead_match.group(1)) if ahead_match else 0,
                 "behind": int(behind_match.group(1)) if behind_match else 0,
-                "date": parts[5],
-                "subject": parts[6],
+                "date": parts[6],
+                "subject": parts[7],
             }
         )
     branches.sort(key=lambda item: (item["remote"], not item["current"], item["name"].lower()))

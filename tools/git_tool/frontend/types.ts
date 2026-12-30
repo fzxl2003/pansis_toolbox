@@ -108,7 +108,15 @@ export type CommitDetail = {
   parents: string[];
   refs: string[];
   message: string;
-  files: Array<{ status: string; path: string; oldPath?: string }>;
+  files: Array<{
+    status: string;
+    path: string;
+    oldPath?: string;
+    additions?: number | null;
+    deletions?: number | null;
+  }>;
+  additions?: number;
+  deletions?: number;
   diff: string;
   diffTruncated: boolean;
 };
@@ -119,6 +127,7 @@ export type Branch = {
   remote: boolean;
   current: boolean;
   sha: string;
+  fullSha: string;
   upstream: string;
   ahead: number;
   behind: number;

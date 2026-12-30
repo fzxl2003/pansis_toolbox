@@ -121,6 +121,19 @@ class RebaseStartPayload(BaseModel):
     todo: list[RebaseTodoItem] = Field(min_length=1, max_length=service.MAX_REBASE_COMMITS)
 
 
+class BranchCommitFilePayload(BaseModel):
+    path: str = Field(min_length=1, max_length=1000)
+    content: str = Field(max_length=service.MAX_FILE_SIZE)
+
+
+class BranchCommitPayload(BaseModel):
+    branchRef: str = Field(min_length=1, max_length=300)
+    baseSha: str = Field(min_length=4, max_length=40)
+    message: str = Field(min_length=1, max_length=5000)
+    files: list[BranchCommitFilePayload] = Field(min_length=1, max_length=200)
+    push: bool = False
+
+
 class CherryPickPayload(BaseModel):
     commits: list[str] = Field(min_length=1, max_length=100)
 
@@ -515,6 +528,20 @@ def start_rebase(request: Request, repo_id: str, payload: RebaseStartPayload) ->
 def rebase_action(request: Request, repo_id: str, action: Literal["continue", "skip", "abort"]) -> dict[str, Any]:
     user = require_user(request)
     return service.continue_operation(user, repo_id, action)
+
+
+@router.post("/repositories/{repo_id}/branch-commit", status_code=201)
+def commit_files_to_branch(request: Request, repo_id: str, payload: BranchCommitPayload) -> dict[str, Any]:
+    user = require_user(request)
+    return service.commit_files_to_branch(
+        user,
+        repo_id,
+        branch_ref=payload.branchRef,
+        base_sha=payload.baseSha,
+        message=payload.message,
+        files=[item.model_dump() for item in payload.files],
+        push=payload.push,
+    )
 
 
 @router.post("/repositories/{repo_id}/cherry-pick")

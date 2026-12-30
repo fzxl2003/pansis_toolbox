@@ -4,7 +4,6 @@ import {
   CloudDownload,
   GitBranch,
   GitCommitHorizontal,
-  GitMerge,
   Loader2,
   Pencil,
   Plus,
@@ -15,7 +14,7 @@ import {
 } from 'lucide-react';
 
 import { apiDelete, apiGet, apiPatch, apiPost } from '../../../frontend/src/api/client';
-import type { Branch, CommitItem, OperationResult, Remote, Tag as TagItem } from './types';
+import type { Branch, CommitItem, Remote, Tag as TagItem } from './types';
 import { API, errorMessage, formatDate } from './utils';
 import { ConfirmModal, EmptyBlock, Modal, Spinner } from './ui';
 
@@ -65,9 +64,6 @@ export function BranchManagerModal({
   const [trackingBranchName, setTrackingBranchName] = useState('');
 
   // Nested management modals
-  const [mergeOpen, setMergeOpen] = useState(false);
-  const [mergeSource, setMergeSource] = useState('');
-  const [mergeMode, setMergeMode] = useState<'no-ff' | 'ff-only'>('no-ff');
   const [tagOpen, setTagOpen] = useState(false);
   const [tagName, setTagName] = useState('');
   const [tagRef, setTagRef] = useState('');
@@ -79,7 +75,6 @@ export function BranchManagerModal({
 
   const localBranches = branches.filter((item) => !item.remote);
   const remoteBranches = branches.filter((item) => item.remote);
-  const branchOptions = [...localBranches, ...remoteBranches];
 
   async function fetchRefs() {
     const [branchResult, tagResult, remoteResult] = await Promise.all([
@@ -98,11 +93,6 @@ export function BranchManagerModal({
     setError('');
     try {
       const { branches: freshBranches, remotes: freshRemotes } = await fetchRefs();
-      setMergeSource((current) => {
-        if (current) return current;
-        const local = freshBranches.find((item) => !item.remote && !item.current);
-        return local ? local.name : '';
-      });
       setTrackingRemote((current) => current || freshRemotes[0]?.name || 'origin');
       setPickerBranchRef((current) => {
         if (current && freshBranches.some((item) => item.fullRef === current)) return current;
@@ -274,25 +264,6 @@ export function BranchManagerModal({
     }
   }
 
-  async function doMerge(event: React.FormEvent) {
-    event.preventDefault();
-    if (!mergeSource.trim()) return;
-    setBusy(true);
-    try {
-      const result = await apiPost<OperationResult>(`${API}/repositories/${repoId}/merge`, {
-        sourceRef: mergeSource.trim(),
-        mode: mergeMode,
-      });
-      setMergeOpen(false);
-      notify(result.status === 'conflict' ? '合并遇到冲突，请解决冲突。' : `已合并「${mergeSource.trim()}」。`);
-      afterChange();
-    } catch (exc) {
-      notify(errorMessage(exc), true);
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function createTag(event: React.FormEvent) {
     event.preventDefault();
     if (!tagName.trim()) return;
@@ -341,7 +312,7 @@ export function BranchManagerModal({
         await apiPost(`${API}/repositories/${repoId}/fetch`, { remote: remote.name });
       }
       const { branches: freshBranches } = await fetchRefs();
-      await loadPickerCommits(freshBranches);
+      if (mode === 'create') await loadPickerCommits(freshBranches);
       notify('已拉取远端分支。');
       onChanged();
     } catch (exc) {
@@ -454,8 +425,15 @@ export function BranchManagerModal({
     <>
       <button className="gt-btn gt-btn-ghost" type="button" onClick={onClose}>取消</button>
       <span className="gt-flex-grow" />
-      <button className="gt-btn gt-btn-secondary" type="button" onClick={() => setMergeOpen(true)}>
-        <GitMerge size={14} />合并分支
+      <button
+        className="gt-btn gt-btn-secondary"
+        type="button"
+        disabled={fetchingRemotes || remotes.length === 0}
+        title={remotes.length === 0 ? '当前仓库没有配置远端' : '依次拉取所有远端分支'}
+        onClick={() => void fetchRemoteBranches()}
+      >
+        {fetchingRemotes ? <Loader2 size={14} className="gt-spin" /> : remotes.length > 1 ? <RefreshCw size={14} /> : <CloudDownload size={14} />}
+        拉取远端分支
       </button>
     </>
   ) : (
@@ -800,47 +778,6 @@ export function BranchManagerModal({
             ))}
           </div>
         </section>
-      )}
-
-      {mergeOpen && (
-        <Modal
-          nested
-          title="合并分支"
-          eyebrow="MERGE"
-          size="compact"
-          onClose={() => setMergeOpen(false)}
-          footer={
-            <>
-              <button className="gt-btn gt-btn-ghost" type="button" onClick={() => setMergeOpen(false)}>取消</button>
-              <span className="gt-flex-grow" />
-              <button className="gt-btn gt-btn-primary" type="submit" form="gt-merge-form" disabled={busy || !mergeSource.trim()}>
-                {busy && <Loader2 size={14} className="gt-spin" />}合并到当前分支
-              </button>
-            </>
-          }
-        >
-          <form id="gt-merge-form" className="gt-form-grid" onSubmit={doMerge}>
-            <p className="gt-muted-note gt-full-col">将所选来源分支合并到当前分支；遇到冲突时会暂停并进入冲突解决流程。</p>
-            <label className="gt-field gt-full-col">
-              <span>来源引用</span>
-              <select className="gt-input" value={mergeSource} onChange={(event) => setMergeSource(event.target.value)}>
-                <option value="">请选择分支</option>
-                {branchOptions.map((branch) => (
-                  <option key={branch.fullRef} value={branch.name}>
-                    {branch.name}{branch.current ? '（当前）' : branch.remote ? '（远端）' : ''}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="gt-field gt-full-col">
-              <span>合并模式</span>
-              <select className="gt-input" value={mergeMode} onChange={(event) => setMergeMode(event.target.value as 'no-ff' | 'ff-only')}>
-                <option value="no-ff">--no-ff（始终创建合并提交）</option>
-                <option value="ff-only">--ff-only（仅允许快进）</option>
-              </select>
-            </label>
-          </form>
-        </Modal>
       )}
 
       {tagOpen && (

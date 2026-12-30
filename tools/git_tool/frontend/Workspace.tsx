@@ -7,7 +7,6 @@ import {
   Loader2,
   RefreshCw,
   Settings,
-  SlidersHorizontal,
   Tag,
 } from 'lucide-react';
 
@@ -108,25 +107,20 @@ export function RepoWorkspace({
     <div className="gt-workspace">
       <header className="gt-repo-header">
         <div className="gt-repo-title">
-          <button className="gt-btn gt-btn-ghost gt-btn-sm" type="button" onClick={onBack}>
-            <ArrowLeft size={14} />仓库列表
+          <button
+            className="gt-icon-btn gt-back-icon"
+            type="button"
+            aria-label="返回仓库列表"
+            title="返回仓库列表"
+            onClick={onBack}
+          >
+            <ArrowLeft size={17} />
           </button>
           <div className="gt-repo-heading">
-            <div>
-              <h1>{overview.repository.name}</h1>
-              <p title={overview.repository.repoPath}>
-                {overview.repository.serverName || overview.repository.serverId} · <code>{overview.repository.repoPath}</code>
-              </p>
-            </div>
-            <div className="gt-repo-badges">
-              <span className="gt-badge gt-badge-working">
-                <GitBranch size={12} />{status.detached ? 'detached HEAD' : status.branch || '—'}
-              </span>
-              <span className={`gt-badge gt-badge-${badge.kind}`}>{badge.label}</span>
-              {status.upstream && (
-                <span className="gt-badge gt-badge-neutral">↑{status.ahead} ↓{status.behind} · {status.upstream}</span>
-              )}
-            </div>
+            <h1>{overview.repository.name}</h1>
+            <p title={overview.repository.repoPath}>
+              {overview.repository.serverName || overview.repository.serverId} · <code>{overview.repository.repoPath}</code>
+            </p>
           </div>
         </div>
         <div className="gt-repo-actions">
@@ -150,19 +144,6 @@ export function RepoWorkspace({
           </button>
         </div>
       </header>
-
-      <div className="gt-head-strip">
-        <span><SlidersHorizontal size={14} />HEAD</span>
-        {head ? (
-          <div>
-            <code>{head.shortSha}</code>
-            <span className="gt-head-subject" title={head.subject}>{head.subject}</span>
-            <small>{head.author} · {formatDate(head.date)}</small>
-          </div>
-        ) : (
-          <small>仓库还没有提交</small>
-        )}
-      </div>
 
       {error && (
         <div className="gt-alert error" role="alert">
@@ -189,22 +170,45 @@ export function RepoWorkspace({
         </div>
       )}
 
-      <nav className="gt-tabs" role="tablist" aria-label="仓库功能">
-        {TABS.map((item) => (
-          <button
-            key={item.key}
-            type="button"
-            role="tab"
-            aria-selected={tab === item.key}
-            className={tab === item.key ? 'is-active' : ''}
-            onClick={() => setTab(item.key)}
-          >
-            {item.label}
-            {item.key === 'changes' && status.files.length > 0 && <span>{status.files.length}</span>}
-            {item.key === 'branches' && operation.inProgress && <span>!</span>}
-          </button>
-        ))}
-      </nav>
+      <div className="gt-workspace-navbar">
+        <nav className="gt-tabs" role="tablist" aria-label="仓库功能">
+          {TABS.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              role="tab"
+              aria-selected={tab === item.key}
+              className={tab === item.key ? 'is-active' : ''}
+              onClick={() => setTab(item.key)}
+            >
+              {item.label}
+              {item.key === 'changes' && status.files.length > 0 && <span>{status.files.length}</span>}
+              {item.key === 'branches' && operation.inProgress && <span>!</span>}
+            </button>
+          ))}
+        </nav>
+        <div className="gt-nav-meta">
+          <div className="gt-nav-branch">
+            <span className="gt-badge gt-badge-working">
+              <GitBranch size={12} />{status.detached ? 'detached HEAD' : status.branch || '—'}
+            </span>
+            <span className={`gt-badge gt-badge-${badge.kind}`}>{badge.label}</span>
+            {status.upstream && (
+              <span className="gt-badge gt-badge-neutral">↑{status.ahead} ↓{status.behind} · {status.upstream}</span>
+            )}
+          </div>
+          {head ? (
+            <div className="gt-head-inline" title={`${head.sha} · ${head.subject} · ${head.author}`}>
+              <span className="gt-head-label">HEAD</span>
+              <code>{head.shortSha}</code>
+              <span className="gt-head-inline-subject">{head.subject}</span>
+              <small>{formatDate(head.date)}</small>
+            </div>
+          ) : (
+            <span className="gt-head-inline"><small>仓库还没有提交</small></span>
+          )}
+        </div>
+      </div>
 
       <div className="gt-tab-body">
         {tab === 'changes' && (

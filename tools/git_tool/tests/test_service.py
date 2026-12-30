@@ -210,6 +210,8 @@ def test_workspace_commit_history_files_stash_and_reset(tmp_path: Path) -> None:
     detail = service.get_commit(USER_A, repo_id, history["items"][0]["sha"])
     assert detail["message"] == "second commit"
     assert any(item["path"] == "new.txt" for item in detail["files"])
+    assert detail["additions"] >= 1
+    assert any(item["path"] == "new.txt" and item["additions"] == 1 for item in detail["files"])
     assert "+new file" in detail["diff"]
 
     tree = service.list_tree(USER_A, repo_id, ref="HEAD", path="")
@@ -473,6 +475,63 @@ def test_interactive_rebase_conflict_resolution_and_abort(tmp_path: Path) -> Non
     assert service.get_operation_state(USER_A, repo_id)["kind"] == "none"
     log = _git(path, "log", "--format=%s", "--reverse", f"{base_sha}..HEAD").splitlines()
     assert log == ["change to B", "change to A"]
+
+
+def test_commit_files_to_other_branch_without_switching(tmp_path: Path) -> None:
+    path = make_repo(tmp_path / "repo")
+    server = create_server(USER_A)
+    repo = register(USER_A, server, path)
+    repo_id = repo["id"]
+    service.create_branch(USER_A, repo_id, name="feature/edit-elsewhere")
+    branches = service.list_branches(USER_A, repo_id)
+    feature = next(item for item in branches if item["name"] == "feature/edit-elsewhere")
+    main_before = _git(path, "rev-parse", "refs/heads/main")
+
+    (path / "README.md").write_text("local dirty change\n", encoding="utf-8")
+    status_before = service.get_status(USER_A, repo_id)
+    assert status_before["branch"] == "main"
+    assert not status_before["clean"]
+
+    result = service.commit_files_to_branch(
+        USER_A,
+        repo_id,
+        branch_ref=feature["fullRef"],
+        base_sha=feature["fullSha"],
+        message="update readme on feature",
+        files=[{"path": "README.md", "content": "feature edited content\n"}],
+    )
+    assert result["pushed"] is False
+    assert len(result["sha"]) == 40
+    assert _git(path, "rev-parse", "refs/heads/main") == main_before
+    assert (path / "README.md").read_text(encoding="utf-8") == "local dirty change\n"
+    assert _git(path, "rev-parse", "refs/heads/feature/edit-elsewhere") == result["sha"]
+    assert _git(path, "log", "-1", "--format=%s", "refs/heads/feature/edit-elsewhere") == "update readme on feature"
+    edited = service.get_file(USER_A, repo_id, ref=feature["fullRef"], path="README.md")
+    assert edited["content"] == "feature edited content\n"
+    assert service.get_status(USER_A, repo_id)["branch"] == "main"
+
+    with pytest.raises(ToolboxError) as exc:
+        service.commit_files_to_branch(
+            USER_A,
+            repo_id,
+            branch_ref=feature["fullRef"],
+            base_sha=feature["fullSha"],
+            message="stale base",
+            files=[{"path": "README.md", "content": "stale\n"}],
+        )
+    assert exc.value.code == "BRANCH_CHANGED"
+
+    current = next(item for item in service.list_branches(USER_A, repo_id) if item["current"])
+    with pytest.raises(ToolboxError) as exc:
+        service.commit_files_to_branch(
+            USER_A,
+            repo_id,
+            branch_ref=current["fullRef"],
+            base_sha=current["fullSha"],
+            message="should be rejected",
+            files=[{"path": "README.md", "content": "nope\n"}],
+        )
+    assert exc.value.code == "CURRENT_BRANCH_EDIT"
 
 
 def test_clone_push_fetch_pull_and_deploy_key_cleanup(tmp_path: Path) -> None:

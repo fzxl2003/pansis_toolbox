@@ -1,10 +1,56 @@
-import { useEffect, useState } from 'react';
-import { ChevronRight, FileCode2, FilePlus2, Folder, Loader2, Pencil, RefreshCw, Save, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronRight,
+  CloudDownload,
+  FileCode2,
+  FilePlus2,
+  Folder,
+  GitBranch,
+  GitCommitHorizontal,
+  Loader2,
+  Pencil,
+  RefreshCw,
+  Save,
+  Search,
+  Tag,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 
-import { apiDelete, apiGet, apiPut } from '../../../frontend/src/api/client';
-import type { FileView, RepoStatus, TreeEntry } from './types';
-import { API, errorMessage, formatSize } from './utils';
+import { apiDelete, apiGet, apiPost, apiPut } from '../../../frontend/src/api/client';
+import type { Branch, CommitItem, FileView, Remote, Tag as TagItem, TreeEntry } from './types';
+import { API, errorMessage, formatDate, formatSize } from './utils';
 import { ConfirmModal, EmptyBlock, Modal, Spinner } from './ui';
+
+type SelectedVersion = { ref: string; label: string; detail?: string; fullSha?: string };
+type BranchDraft = { baseSha: string; label: string; files: Record<string, string> };
+
+function currentBranchOf(branches: Branch[]): Branch | null {
+  return branches.find((branch) => branch.current && !branch.remote) || null;
+}
+
+function currentBranchLabel(branches: Branch[]): string {
+  const current = currentBranchOf(branches);
+  return current ? `当前分支 · ${current.name}` : '当前分支 · HEAD';
+}
+
+function currentBranchDetail(branches: Branch[]): string | undefined {
+  const current = currentBranchOf(branches);
+  return current ? `${current.sha} · ${current.subject}` : undefined;
+}
+
+function commitMatches(commit: CommitItem, query: string): boolean {
+  return `${commit.shortSha} ${commit.sha} ${commit.subject} ${commit.author} ${commit.refs.join(' ')}`
+    .toLowerCase()
+    .includes(query);
+}
+
+function isWorkingTreeVersion(ref: string, branches: Branch[]): boolean {
+  if (ref === 'HEAD') return true;
+  const current = currentBranchOf(branches);
+  return Boolean(current && ref === current.fullRef);
+}
 
 export function FilesTab({
   repoId,
@@ -15,8 +61,21 @@ export function FilesTab({
   onRefresh: () => Promise<void>;
   notify: (text: string, error?: boolean) => void;
 }) {
-  const [refInput, setRefInput] = useState('HEAD');
   const [appliedRef, setAppliedRef] = useState('HEAD');
+  const [selectedVersion, setSelectedVersion] = useState<SelectedVersion>({
+    ref: 'HEAD',
+    label: '当前分支',
+  });
+  const [branches, setBranches] = useState<Branch[]>([]);
+  const [tags, setTags] = useState<TagItem[]>([]);
+  const [versionModalOpen, setVersionModalOpen] = useState(false);
+  const [versionSearch, setVersionSearch] = useState('');
+  const [draftVersion, setDraftVersion] = useState<SelectedVersion | null>(null);
+  const [pickerBranchRef, setPickerBranchRef] = useState('');
+  const [branchCommits, setBranchCommits] = useState<Record<string, CommitItem[]>>({});
+  const [versionCommitsLoading, setVersionCommitsLoading] = useState(false);
+  const [versionFetching, setVersionFetching] = useState(false);
+
   const [path, setPath] = useState('');
   const [entries, setEntries] = useState<TreeEntry[]>([]);
   const [treeLoading, setTreeLoading] = useState(true);
@@ -32,6 +91,29 @@ export function FilesTab({
   const [newContent, setNewContent] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const [draftsByBranch, setDraftsByBranch] = useState<Record<string, BranchDraft>>({});
+  const [commitModalOpen, setCommitModalOpen] = useState(false);
+  const [commitMessage, setCommitMessage] = useState('');
+  const [commitBusy, setCommitBusy] = useState(false);
+  const [commitError, setCommitError] = useState('');
+
+  const currentBranch = useMemo(() => currentBranchOf(branches), [branches]);
+  const workingTreeView = isWorkingTreeVersion(appliedRef, branches);
+  const targetDraftBranch =
+    !workingTreeView
+      ? branches.find((branch) => !branch.remote && branch.fullRef === appliedRef) || null
+      : null;
+  const draftKey = targetDraftBranch?.fullRef || '';
+  const draftEntry = draftKey ? draftsByBranch[draftKey] : undefined;
+  const draftFiles = draftEntry?.files || {};
+  const draftCount = Object.keys(draftFiles).length;
+  const versionReadOnly = !workingTreeView && !targetDraftBranch;
+  const readonlyNote = appliedRef.startsWith('refs/remotes/')
+    ? '远端分支只读 · 请先创建/切换到对应本地分支'
+    : appliedRef.startsWith('refs/tags/')
+      ? '标签版本只读'
+      : '历史版本只读';
 
   async function loadTree(targetPath = path, ref = appliedRef) {
     setTreeLoading(true);
@@ -53,24 +135,135 @@ export function FilesTab({
     void loadTree(path, appliedRef);
   }, [repoId, appliedRef, path]);
 
-  function applyRef(event: React.FormEvent) {
-    event.preventDefault();
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([
+      apiGet<{ branches: Branch[] }>(`${API}/repositories/${repoId}/branches`),
+      apiGet<{ tags: TagItem[] }>(`${API}/repositories/${repoId}/tags`),
+    ])
+      .then(([branchResult, tagResult]) => {
+        if (cancelled) return;
+        setBranches(branchResult.branches);
+        setTags(tagResult.tags);
+        setSelectedVersion((current) =>
+          current.ref === 'HEAD'
+            ? { ref: 'HEAD', label: currentBranchLabel(branchResult.branches), detail: currentBranchDetail(branchResult.branches) }
+            : current,
+        );
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [repoId]);
+
+  async function refreshVersionRefs(): Promise<Branch[]> {
+    const [branchResult, tagResult] = await Promise.all([
+      apiGet<{ branches: Branch[] }>(`${API}/repositories/${repoId}/branches`),
+      apiGet<{ tags: TagItem[] }>(`${API}/repositories/${repoId}/tags`),
+    ]);
+    setBranches(branchResult.branches);
+    setTags(tagResult.tags);
+    setSelectedVersion((current) => {
+      if (current.ref === 'HEAD') {
+        return { ref: 'HEAD', label: currentBranchLabel(branchResult.branches), detail: currentBranchDetail(branchResult.branches) };
+      }
+      const branch = branchResult.branches.find((item) => item.fullRef === current.ref);
+      if (branch) {
+        return {
+          ...current,
+          label: `${branch.remote ? '远端分支' : '分支'} · ${branch.name}`,
+          detail: `${branch.sha} · ${branch.subject}`,
+          fullSha: branch.fullSha,
+        };
+      }
+      return current;
+    });
+    const entries = await Promise.all(
+      branchResult.branches.map(async (branch) => {
+        try {
+          const result = await apiGet<{ items: CommitItem[] }>(
+            `${API}/repositories/${repoId}/commits?refs=${encodeURIComponent(branch.fullRef)}&pageSize=30`,
+          );
+          return [branch.fullRef, result.items] as const;
+        } catch {
+          return [branch.fullRef, [] as CommitItem[]] as const;
+        }
+      }),
+    );
+    setBranchCommits(Object.fromEntries(entries));
+    return branchResult.branches;
+  }
+
+  async function openVersionPicker() {
+    setVersionModalOpen(true);
+    setVersionSearch('');
+    setDraftVersion(selectedVersion);
+    setVersionCommitsLoading(true);
+    try {
+      const freshBranches = await refreshVersionRefs();
+      const current = currentBranchOf(freshBranches);
+      const selectedBranch = freshBranches.find((branch) => branch.fullRef === selectedVersion.ref);
+      setPickerBranchRef(selectedBranch?.fullRef || current?.fullRef || freshBranches[0]?.fullRef || '');
+    } catch (exc) {
+      notify(errorMessage(exc), true);
+    } finally {
+      setVersionCommitsLoading(false);
+    }
+  }
+
+  async function fetchRemoteBranches() {
+    setVersionFetching(true);
+    try {
+      const remoteResult = await apiGet<{ remotes: Remote[] }>(`${API}/repositories/${repoId}/remotes`);
+      if (remoteResult.remotes.length === 0) {
+        notify('当前仓库还没有配置远端，请先在「仓库设置」中添加远端。', true);
+        return;
+      }
+      for (const remote of remoteResult.remotes) {
+        await apiPost(`${API}/repositories/${repoId}/fetch`, { remote: remote.name });
+      }
+      const freshBranches = await refreshVersionRefs();
+      setPickerBranchRef((currentRef) => {
+        if (currentRef && freshBranches.some((branch) => branch.fullRef === currentRef)) return currentRef;
+        const current = currentBranchOf(freshBranches);
+        return current?.fullRef || freshBranches[0]?.fullRef || '';
+      });
+      notify('已拉取远端分支。');
+    } catch (exc) {
+      notify(errorMessage(exc), true);
+    } finally {
+      setVersionFetching(false);
+    }
+  }
+
+  function applyDraftVersion() {
+    if (!draftVersion) return;
+    setAppliedRef(draftVersion.ref);
+    setSelectedVersion(draftVersion);
     setSelectedFile(null);
     setEditMode(false);
     setPath('');
-    setAppliedRef(refInput.trim() || 'HEAD');
+    setVersionModalOpen(false);
   }
 
   async function openFile(filePath: string) {
     setFileLoading(true);
     setFileError('');
     setEditMode(false);
+    const readRef = workingTreeView ? 'WORKING' : appliedRef || 'HEAD';
     try {
       const result = await apiGet<FileView>(
-        `${API}/repositories/${repoId}/file?ref=${encodeURIComponent(appliedRef || 'HEAD')}&path=${encodeURIComponent(filePath)}`,
+        `${API}/repositories/${repoId}/file?ref=${encodeURIComponent(readRef)}&path=${encodeURIComponent(filePath)}`,
       );
-      setSelectedFile(result);
-      setEditContent(result.content);
+      const draftContent = draftKey ? draftsByBranch[draftKey]?.files[filePath] : undefined;
+      if (draftContent !== undefined) {
+        setSelectedFile({ ...result, content: draftContent });
+        setEditContent(draftContent);
+      } else {
+        setSelectedFile(result);
+        setEditContent(result.content);
+      }
     } catch (exc) {
       setFileError(errorMessage(exc));
       setSelectedFile(null);
@@ -81,6 +274,27 @@ export function FilesTab({
 
   async function saveEdit() {
     if (!selectedFile) return;
+    if (!workingTreeView && !targetDraftBranch) {
+      notify(readonlyNote, true);
+      return;
+    }
+    if (targetDraftBranch) {
+      const path = selectedFile.path;
+      const content = editContent;
+      const baseSha = selectedVersion.fullSha || targetDraftBranch.fullSha || targetDraftBranch.sha;
+      setDraftsByBranch((current) => {
+        const existing = current[draftKey] || { baseSha, label: selectedVersion.label, files: {} };
+        return {
+          ...current,
+          [draftKey]: { ...existing, files: { ...existing.files, [path]: content } },
+        };
+      });
+      setSelectedFile({ ...selectedFile, content });
+      setEditContent(content);
+      setEditMode(false);
+      notify(`已保存「${path}」到待提交修改，可继续修改其他文件后统一提交。`);
+      return;
+    }
     setSaving(true);
     try {
       await apiPut(`${API}/repositories/${repoId}/file`, { path: selectedFile.path, content: editContent });
@@ -92,6 +306,83 @@ export function FilesTab({
       notify(errorMessage(exc), true);
     } finally {
       setSaving(false);
+    }
+  }
+
+  function removeDraftFile(path: string) {
+    if (!draftKey) return;
+    setDraftsByBranch((current) => {
+      const entry = current[draftKey];
+      if (!entry) return current;
+      const files = { ...entry.files };
+      delete files[path];
+      const next = { ...current };
+      if (Object.keys(files).length === 0) {
+        delete next[draftKey];
+      } else {
+        next[draftKey] = { ...entry, files };
+      }
+      return next;
+    });
+    if (selectedFile?.path === path) {
+      setSelectedFile(null);
+      setEditMode(false);
+    }
+  }
+
+  async function commitDrafts(pushAfter: boolean) {
+    if (!targetDraftBranch || !draftKey) return;
+    const message = commitMessage.trim();
+    if (!message) {
+      setCommitError('请输入提交信息');
+      return;
+    }
+    const entry = draftsByBranch[draftKey];
+    if (!entry || Object.keys(entry.files).length === 0) {
+      setCommitError('没有待提交的修改');
+      return;
+    }
+    setCommitBusy(true);
+    setCommitError('');
+    try {
+      const shouldPush = pushAfter && Boolean(targetDraftBranch.upstream);
+      const result = await apiPost<{ sha: string; branch: string; pushed: boolean; pushError: string | null }>(
+        `${API}/repositories/${repoId}/branch-commit`,
+        {
+          branchRef: targetDraftBranch.fullRef,
+          baseSha: entry.baseSha,
+          message,
+          files: Object.entries(entry.files).map(([filePath, content]) => ({ path: filePath, content })),
+          push: shouldPush,
+        },
+      );
+      setDraftsByBranch((current) => {
+        const next = { ...current };
+        delete next[draftKey];
+        return next;
+      });
+      setCommitModalOpen(false);
+      setCommitMessage('');
+      setCommitError('');
+      if (shouldPush) {
+        if (result.pushError) {
+          notify(`已提交到分支「${targetDraftBranch.name}」，但推送失败：${result.pushError}`, true);
+        } else {
+          notify(`已提交到分支「${targetDraftBranch.name}」并推送到 ${targetDraftBranch.upstream}。`);
+        }
+      } else {
+        notify(`已提交到分支「${targetDraftBranch.name}」。`);
+      }
+      await refreshVersionRefs();
+      await onRefresh();
+      await loadTree(path, appliedRef);
+      if (selectedFile) {
+        await openFile(selectedFile.path);
+      }
+    } catch (exc) {
+      setCommitError(errorMessage(exc));
+    } finally {
+      setCommitBusy(false);
     }
   }
 
@@ -107,8 +398,7 @@ export function FilesTab({
       setNewContent('');
       await onRefresh();
       setPath('');
-      setAppliedRef(refInput.trim() || 'HEAD');
-      await loadTree(path, appliedRef);
+      await loadTree('', appliedRef);
     } catch (exc) {
       notify(errorMessage(exc), true);
     } finally {
@@ -133,6 +423,44 @@ export function FilesTab({
     }
   }
 
+  const normalizedSearch = versionSearch.trim().toLowerCase();
+  const currentBranchMatches = useMemo(() => {
+    if (!normalizedSearch) return true;
+    const current = currentBranch;
+    return `当前分支 ${current?.name || 'head'} ${current?.sha || ''} ${current?.subject || ''}`
+      .toLowerCase()
+      .includes(normalizedSearch);
+  }, [currentBranch, normalizedSearch]);
+  const filteredBranches = useMemo(() => {
+    if (!normalizedSearch) return branches;
+    return branches.filter((branch) => {
+      const branchText = `${branch.name} ${branch.fullRef} ${branch.sha} ${branch.subject} ${branch.upstream}`.toLowerCase();
+      if (branchText.includes(normalizedSearch)) return true;
+      return (branchCommits[branch.fullRef] || []).some((commit) => commitMatches(commit, normalizedSearch));
+    });
+  }, [branches, branchCommits, normalizedSearch]);
+  const filteredTags = useMemo(() => {
+    if (!normalizedSearch) return tags;
+    return tags.filter((tag) =>
+      `${tag.name} ${tag.sha} ${tag.subject}`.toLowerCase().includes(normalizedSearch),
+    );
+  }, [tags, normalizedSearch]);
+  const selectedPickerBranch = useMemo(
+    () => branches.find((branch) => branch.fullRef === pickerBranchRef) || null,
+    [branches, pickerBranchRef],
+  );
+  const selectedBranchCommits = selectedPickerBranch ? branchCommits[selectedPickerBranch.fullRef] || [] : [];
+  const matchedSelectedCommits = normalizedSearch
+    ? selectedBranchCommits.filter((commit) => commitMatches(commit, normalizedSearch))
+    : selectedBranchCommits;
+  const visibleSelectedCommits = normalizedSearch && matchedSelectedCommits.length > 0
+    ? matchedSelectedCommits
+    : selectedBranchCommits;
+  const hasVersionMatches =
+    (currentBranchMatches && Boolean(currentBranch)) ||
+    filteredBranches.length > 0 ||
+    filteredTags.length > 0;
+
   const crumbs = path ? path.split('/') : [];
 
   return (
@@ -141,24 +469,43 @@ export function FilesTab({
         <header className="gt-panel-head">
           <div>
             <h2>仓库文件</h2>
-            <p>按分支/标签/提交浏览文件；保存与新建会写入服务器工作区，不会自动提交。</p>
           </div>
           <div className="gt-row-actions">
-            <button className="gt-btn gt-btn-secondary gt-btn-sm" type="button" onClick={() => setNewFileOpen(true)}>
-              <FilePlus2 size={14} />新建文件
+            <button
+              className="gt-version-button"
+              type="button"
+              title={`查看版本${selectedVersion.detail ? ` · ${selectedVersion.detail}` : ''}`}
+              onClick={() => void openVersionPicker()}
+            >
+              <span className="gt-version-button-icon"><GitBranch size={15} /></span>
+              <span className="gt-version-button-copy">
+                <strong>{selectedVersion.label}</strong>
+              </span>
+              <ChevronDown size={14} />
             </button>
+            {workingTreeView && (
+              <button className="gt-btn gt-btn-secondary gt-btn-sm" type="button" onClick={() => setNewFileOpen(true)}>
+                <FilePlus2 size={14} />新建文件
+              </button>
+            )}
+            {targetDraftBranch && draftCount > 0 && (
+              <button
+                className="gt-btn gt-btn-primary gt-btn-sm"
+                type="button"
+                onClick={() => {
+                  setCommitMessage('');
+                  setCommitError('');
+                  setCommitModalOpen(true);
+                }}
+              >
+                <GitCommitHorizontal size={14} />提交修改 ({draftCount})
+              </button>
+            )}
             <button className="gt-btn gt-btn-secondary gt-btn-sm" type="button" onClick={() => void loadTree()}>
               <RefreshCw size={13} />刷新
             </button>
           </div>
         </header>
-        <form className="gt-filter-bar" onSubmit={applyRef}>
-          <label className="gt-field gt-flex-grow">
-            <span>浏览引用</span>
-            <input className="gt-input" value={refInput} placeholder="HEAD / 分支 / 标签 / 提交哈希" onChange={(event) => setRefInput(event.target.value)} />
-          </label>
-          <button className="gt-btn gt-btn-secondary" type="submit">应用</button>
-        </form>
       </section>
 
       <div className="gt-files-layout">
@@ -183,7 +530,7 @@ export function FilesTab({
             ) : treeError ? (
               <div className="gt-alert error" role="alert">{treeError}</div>
             ) : entries.length === 0 ? (
-              <EmptyBlock icon={<Folder size={24} />} title="空目录" description="该引用下此目录没有文件。" />
+              <EmptyBlock icon={<Folder size={24} />} title="空目录" description="该版本下此目录没有文件。" />
             ) : (
               <div className="gt-tree-list">
                 {entries.map((entry) => (
@@ -203,6 +550,9 @@ export function FilesTab({
                   >
                     {entry.type === 'dir' ? <Folder size={15} /> : <FileCode2 size={15} />}
                     <span title={entry.path}>{entry.name}</span>
+                    {entry.type === 'file' && draftFiles[entry.path] !== undefined && (
+                      <span className="gt-tree-draft">已修改</span>
+                    )}
                     {entry.type === 'file' && <small>{formatSize(entry.size)}</small>}
                   </button>
                 ))}
@@ -217,28 +567,53 @@ export function FilesTab({
               <h2>{selectedFile ? selectedFile.path : '文件内容'}</h2>
               <p>
                 {selectedFile
-                  ? `${selectedFile.ref} · ${formatSize(selectedFile.size)}${selectedFile.binary ? ' · 二进制' : ''}${selectedFile.truncated ? ' · 已截断' : ''}`
+                  ? `${selectedVersion.label} · ${formatSize(selectedFile.size)}${selectedFile.binary ? ' · 二进制' : ''}${selectedFile.truncated ? ' · 已截断' : ''}${draftFiles[selectedFile.path] !== undefined ? ' · 已修改（待提交）' : ''}`
                   : '选择左侧文件查看内容'}
               </p>
             </div>
             {selectedFile && (
               <div className="gt-row-actions">
-                {!editMode && selectedFile.editable && (
-                  <button className="gt-btn gt-btn-secondary gt-btn-sm" type="button" onClick={() => { setEditMode(true); setEditContent(selectedFile.content); }}>
-                    <Pencil size={13} />编辑
-                  </button>
+                {versionReadOnly ? (
+                  <span className="gt-readonly-note" title={readonlyNote}>{readonlyNote}</span>
+                ) : targetDraftBranch ? (
+                  <>
+                    {draftFiles[selectedFile.path] !== undefined && (
+                      <span className="gt-draft-note">待提交</span>
+                    )}
+                    {!editMode && selectedFile.editable && (
+                      <button className="gt-btn gt-btn-secondary gt-btn-sm" type="button" onClick={() => { setEditMode(true); setEditContent(selectedFile.content); }}>
+                        <Pencil size={13} />编辑
+                      </button>
+                    )}
+                    {editMode && (
+                      <button className="gt-btn gt-btn-primary gt-btn-sm" type="button" disabled={saving} onClick={() => void saveEdit()}>
+                        {saving ? <Loader2 size={13} className="gt-spin" /> : <Save size={13} />}保存修改
+                      </button>
+                    )}
+                    {editMode && (
+                      <button className="gt-btn gt-btn-ghost gt-btn-sm" type="button" onClick={() => setEditMode(false)}>取消</button>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {!editMode && selectedFile.editable && (
+                      <button className="gt-btn gt-btn-secondary gt-btn-sm" type="button" onClick={() => { setEditMode(true); setEditContent(selectedFile.content); }}>
+                        <Pencil size={13} />编辑
+                      </button>
+                    )}
+                    {editMode && (
+                      <button className="gt-btn gt-btn-primary gt-btn-sm" type="button" disabled={saving} onClick={() => void saveEdit()}>
+                        {saving ? <Loader2 size={13} className="gt-spin" /> : <Save size={13} />}保存
+                      </button>
+                    )}
+                    {editMode && (
+                      <button className="gt-btn gt-btn-ghost gt-btn-sm" type="button" onClick={() => setEditMode(false)}>取消</button>
+                    )}
+                    <button className="gt-icon-btn gt-danger" type="button" aria-label="删除工作区文件" title="删除工作区文件" onClick={() => setDeleteTarget(selectedFile.path)}>
+                      <Trash2 size={15} />
+                    </button>
+                  </>
                 )}
-                {editMode && (
-                  <button className="gt-btn gt-btn-primary gt-btn-sm" type="button" disabled={saving} onClick={() => void saveEdit()}>
-                    {saving ? <Loader2 size={13} className="gt-spin" /> : <Save size={13} />}保存
-                  </button>
-                )}
-                {editMode && (
-                  <button className="gt-btn gt-btn-ghost gt-btn-sm" type="button" onClick={() => setEditMode(false)}>取消</button>
-                )}
-                <button className="gt-icon-btn gt-danger" type="button" aria-label="删除工作区文件" title="删除工作区文件" onClick={() => setDeleteTarget(selectedFile.path)}>
-                  <Trash2 size={15} />
-                </button>
               </div>
             )}
           </header>
@@ -255,16 +630,305 @@ export function FilesTab({
                 <p>不支持在线查看或编辑此文件。</p>
               </div>
             ) : editMode ? (
-              <>
-                <div className="gt-muted-note">保存后将写入服务器工作区（不自动提交），可在「变更」标签页中查看并提交。</div>
-                <textarea className="gt-input gt-code-area" rows={22} value={editContent} onChange={(event) => setEditContent(event.target.value)} />
-              </>
+              <textarea className="gt-input gt-code-area" rows={22} value={editContent} onChange={(event) => setEditContent(event.target.value)} />
             ) : (
               <pre className="gt-file-content">{selectedFile.content}</pre>
             )}
           </div>
         </section>
       </div>
+
+      {versionModalOpen && (
+        <Modal
+          title="选择查看版本"
+          eyebrow="BROWSE VERSION"
+          size="wide"
+          onClose={() => setVersionModalOpen(false)}
+          footer={
+            <>
+              <button className="gt-btn gt-btn-ghost" type="button" onClick={() => setVersionModalOpen(false)}>取消</button>
+              <span className="gt-flex-grow" />
+              <button className="gt-btn gt-btn-primary" type="button" disabled={!draftVersion} onClick={applyDraftVersion}>
+                选择此版本
+              </button>
+            </>
+          }
+        >
+          <div className="gt-picker-toolbar">
+            <label className="gt-field gt-flex-grow">
+              <span>搜索分支、标签或分支中的提交</span>
+              <span className="gt-search-input">
+                <Search size={14} />
+                <input
+                  className="gt-input"
+                  value={versionSearch}
+                  placeholder="输入分支名、标签、提交信息、作者或哈希"
+                  aria-label="搜索版本"
+                  onChange={(event) => setVersionSearch(event.target.value)}
+                />
+              </span>
+            </label>
+            <button
+              className="gt-btn gt-btn-secondary"
+              type="button"
+              disabled={versionFetching}
+              title="依次拉取所有远端分支"
+              onClick={() => void fetchRemoteBranches()}
+            >
+              {versionFetching ? <Loader2 size={14} className="gt-spin" /> : <RefreshCw size={14} />}
+              拉取远端分支
+            </button>
+          </div>
+          <div className="gt-picker-current-line">
+            <span>当前选择：<strong>{draftVersion?.label || '未选择'}</strong></span>
+          </div>
+          {!hasVersionMatches && !versionCommitsLoading ? (
+            <EmptyBlock icon={<Search size={22} />} title="没有匹配的版本" />
+          ) : (
+            <div className="gt-picker-columns">
+              <section className="gt-picker-section">
+                <h4>分支与标签 ({filteredBranches.length + filteredTags.length})</h4>
+                <div className="gt-picker-list">
+                  {versionCommitsLoading ? (
+                    <Spinner label="正在加载分支…" />
+                  ) : (
+                    <>
+                      {currentBranchMatches && currentBranch && (
+                        <button
+                          type="button"
+                          className={`gt-picker-row-button${draftVersion?.ref === 'HEAD' ? ' is-active' : ''}`}
+                          onClick={() => {
+                            setDraftVersion({
+                              ref: 'HEAD',
+                              label: currentBranchLabel(branches),
+                              detail: currentBranchDetail(branches),
+                              fullSha: currentBranch.fullSha,
+                            });
+                            setPickerBranchRef(currentBranch.fullRef);
+                          }}
+                        >
+                          <span className="gt-picker-row-icon"><GitCommitHorizontal size={14} /></span>
+                          <span className="gt-picker-option-body">
+                            <span className="gt-picker-row-title">
+                              <strong>当前分支 · {currentBranch.name}</strong>
+                              {draftVersion?.ref === 'HEAD' && <span className="gt-badge gt-badge-success">已选</span>}
+                              <span className="gt-badge gt-badge-success">HEAD</span>
+                            </span>
+                            <small><code>{currentBranch.sha}</code> · {currentBranch.subject}</small>
+                          </span>
+                        </button>
+                      )}
+                      {filteredBranches.map((branch) => {
+                        const commits = branchCommits[branch.fullRef] || [];
+                        const matchedCount = normalizedSearch
+                          ? commits.filter((commit) => commitMatches(commit, normalizedSearch)).length
+                          : 0;
+                        const selectedBranch = draftVersion?.ref === branch.fullRef;
+                        const viewingBranch = draftVersion?.ref !== 'HEAD' && draftVersion?.ref !== branch.fullRef && pickerBranchRef === branch.fullRef;
+                        return (
+                          <button
+                            type="button"
+                            key={branch.fullRef}
+                            className={`gt-picker-row-button${selectedBranch || viewingBranch ? ' is-active' : ''}`}
+                            onClick={() => {
+                              setDraftVersion({
+                                ref: branch.fullRef,
+                                label: `${branch.remote ? '远端分支' : '分支'} · ${branch.name}`,
+                                detail: `${branch.sha} · ${branch.subject}`,
+                                fullSha: branch.fullSha,
+                              });
+                              setPickerBranchRef(branch.fullRef);
+                            }}
+                          >
+                            <span className="gt-picker-row-icon">
+                              {branch.remote ? <CloudDownload size={14} /> : <GitBranch size={14} />}
+                            </span>
+                            <span className="gt-picker-option-body">
+                              <span className="gt-picker-row-title">
+                                <strong title={branch.name}>{branch.name}</strong>
+                                {selectedBranch && <span className="gt-badge gt-badge-success">已选</span>}
+                                {branch.current && <span className="gt-badge gt-badge-success">当前</span>}
+                                <span className={`gt-badge ${branch.remote ? 'gt-badge-pending' : 'gt-badge-neutral'}`}>
+                                  {branch.remote ? '远端' : '本地'}
+                                </span>
+                                {matchedCount > 0 && <span className="gt-badge gt-badge-working">{matchedCount} 个匹配提交</span>}
+                              </span>
+                              <small title={`${branch.sha} · ${branch.subject}`}>
+                                <code>{branch.sha}</code> · {branch.subject}
+                              </small>
+                            </span>
+                          </button>
+                        );
+                      })}
+                      {filteredTags.length > 0 && <div className="gt-picker-divider" />}
+                      {filteredTags.map((tag) => {
+                        const tagRef = `refs/tags/${tag.name}`;
+                        const selectedTag = draftVersion?.ref === tagRef;
+                        return (
+                          <button
+                            type="button"
+                            key={tag.name}
+                            className={`gt-picker-row-button${selectedTag ? ' is-active' : ''}`}
+                            onClick={() => {
+                              setDraftVersion({
+                                ref: tagRef,
+                                label: `标签 · ${tag.name}`,
+                                detail: tag.subject || '轻量标签',
+                              });
+                            }}
+                          >
+                            <span className="gt-picker-row-icon"><Tag size={14} /></span>
+                            <span className="gt-picker-option-body">
+                              <span className="gt-picker-row-title">
+                                <strong>{tag.name}</strong>
+                                {selectedTag && <span className="gt-badge gt-badge-success">已选</span>}
+                                <span className="gt-badge gt-badge-neutral">TAG</span>
+                              </span>
+                              <small><code>{tag.sha}</code> · {tag.subject || '轻量标签'}</small>
+                            </span>
+                          </button>
+                        );
+                      })}
+                      {!currentBranchMatches && filteredBranches.length === 0 && filteredTags.length === 0 && (
+                        <div className="gt-picker-empty">没有匹配的分支或标签</div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </section>
+
+              <section className="gt-picker-section">
+                <h4>提交 ({visibleSelectedCommits.length})</h4>
+                <div className="gt-picker-list">
+                  {versionCommitsLoading ? (
+                    <Spinner label="正在加载分支提交…" />
+                  ) : !selectedPickerBranch ? (
+                    <div className="gt-picker-empty">请先在左侧选择一个分支</div>
+                  ) : visibleSelectedCommits.length === 0 ? (
+                    <div className="gt-picker-empty">该分支没有匹配的提交</div>
+                  ) : visibleSelectedCommits.map((commit) => {
+                    const selectedCommit = draftVersion?.ref === commit.sha;
+                    return (
+                      <button
+                        type="button"
+                        key={commit.sha}
+                        className={`gt-picker-row-button gt-picker-commit-row${selectedCommit ? ' is-active' : ''}`}
+                        onClick={() =>
+                          setDraftVersion({
+                            ref: commit.sha,
+                            label: `提交 · ${commit.shortSha}`,
+                            detail: commit.subject,
+                          })
+                        }
+                      >
+                        <span className="gt-picker-row-icon"><GitCommitHorizontal size={13} /></span>
+                        <span className="gt-picker-option-body">
+                          <span className="gt-picker-row-title">
+                            <strong title={commit.subject}>{commit.subject}</strong>
+                            {selectedCommit && <span className="gt-badge gt-badge-success">已选</span>}
+                            {commit.refs.slice(0, 2).map((ref) => (
+                              <span className="gt-picker-ref-chip" key={ref} title={ref}>{ref}</span>
+                            ))}
+                            {commit.refs.length > 2 && <span className="gt-picker-ref-chip">+{commit.refs.length - 2}</span>}
+                          </span>
+                          <small>
+                            <code>{commit.shortSha}</code> · {commit.author} · {formatDate(commit.date)}
+                          </small>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            </div>
+          )}
+        </Modal>
+      )}
+
+      {commitModalOpen && targetDraftBranch && draftEntry && (
+        <Modal
+          title="提交修改到分支"
+          eyebrow={`COMMIT · ${targetDraftBranch.name}`}
+          size="normal"
+          onClose={() => setCommitModalOpen(false)}
+          footer={
+            <>
+              <button className="gt-btn gt-btn-ghost" type="button" disabled={commitBusy} onClick={() => setCommitModalOpen(false)}>取消</button>
+              <span className="gt-flex-grow" />
+              {targetDraftBranch.upstream ? (
+                <>
+                  <button
+                    className="gt-btn gt-btn-secondary"
+                    type="button"
+                    disabled={commitBusy || !commitMessage.trim() || draftCount === 0}
+                    onClick={() => void commitDrafts(false)}
+                  >
+                    {commitBusy && <Loader2 size={14} className="gt-spin" />}仅提交
+                  </button>
+                  <button
+                    className="gt-btn gt-btn-primary"
+                    type="button"
+                    disabled={commitBusy || !commitMessage.trim() || draftCount === 0}
+                    onClick={() => void commitDrafts(true)}
+                  >
+                    {commitBusy ? <Loader2 size={14} className="gt-spin" /> : <Upload size={14} />}
+                    提交并推送
+                  </button>
+                </>
+              ) : (
+                <button
+                  className="gt-btn gt-btn-primary"
+                  type="button"
+                  disabled={commitBusy || !commitMessage.trim() || draftCount === 0}
+                  onClick={() => void commitDrafts(false)}
+                >
+                  {commitBusy ? <Loader2 size={14} className="gt-spin" /> : <GitCommitHorizontal size={14} />}
+                  提交
+                </button>
+              )}
+            </>
+          }
+        >
+          {commitError && <div className="gt-alert error" role="alert">{commitError}</div>}
+          <div className="gt-commit-target">
+            <div><span>目标分支</span><strong>{targetDraftBranch.name}</strong></div>
+            <div><span>基于提交</span><code>{(draftEntry.baseSha || '').slice(0, 10)}</code></div>
+            <div>
+              <span>跟踪分支</span>
+              {targetDraftBranch.upstream ? <code>{targetDraftBranch.upstream}</code> : <small>未设置（仅支持提交）</small>}
+            </div>
+          </div>
+          <div className="gt-commit-draft-list">
+            {Object.keys(draftFiles).map((filePath) => (
+              <div className="gt-commit-draft-row" key={filePath}>
+                <code title={filePath}>{filePath}</code>
+                <button
+                  className="gt-icon-btn gt-danger"
+                  type="button"
+                  aria-label={`移除 ${filePath} 的修改`}
+                  title="移除该文件的修改"
+                  disabled={commitBusy}
+                  onClick={() => removeDraftFile(filePath)}
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
+            ))}
+          </div>
+          <label className="gt-field">
+            <span>提交信息</span>
+            <textarea
+              className="gt-input"
+              rows={3}
+              value={commitMessage}
+              maxLength={5000}
+              placeholder="描述本次修改"
+              onChange={(event) => setCommitMessage(event.target.value)}
+            />
+          </label>
+          <p className="gt-muted-note">未提交的修改仅保存在当前页面中，刷新页面后会丢失。</p>
+        </Modal>
+      )}
 
       {newFileOpen && (
         <Modal

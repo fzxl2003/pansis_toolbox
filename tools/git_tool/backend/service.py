@@ -1,0 +1,2109 @@
+"""Backend service for the Git tool.
+
+All Git operations are executed on a user-authorized SSH server through the
+platform SSH connection pool.  The platform database stores only per-user
+repository registrations, operation logs, interactive rebase plans and UI
+preferences; repository contents never leave the SSH server.
+"""
+from __future__ import annotations
+
+import base64
+import posixpath
+import re
+import shlex
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Iterator
+
+from backend.app.core.errors import ToolboxError
+from backend.app.db.database import user_tool_connection_context
+from backend.app.services import github_key_service, ssh_connection_service, ssh_server_service
+from backend.app.services.auth_service import User
+from backend.app.services.data_management import DataCategory, register_tool_categories
+from backend.app.services.ssh_connection_service import SSHConnectionSpec
+
+TOOL_ID = "git_tool"
+DEFAULT_TIMEOUT = 30
+NETWORK_TIMEOUT = 120
+MAX_OUTPUT = 2 * 1024 * 1024
+MAX_FILE_SIZE = 512 * 1024
+MAX_DIFF_SIZE = 512 * 1024
+MAX_REBASE_COMMITS = 200
+TEMP_PREFIX = "pansis_git_tool_"
+
+CONFLICT_STATUSES = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
+SYNC_STRATEGIES = {"merge", "rebase", "ff-only"}
+
+_initialized_dbs: set[str] = set()
+_repo_locks_guard = threading.Lock()
+_repo_locks: dict[str, threading.Lock] = {}
+
+register_tool_categories(
+    TOOL_ID,
+    [
+        DataCategory(
+            "config",
+            ["git_repositories", "git_rebase_plans", "git_ui_prefs"],
+            None,
+            "Git 仓库注册与配置",
+        ),
+        DataCategory(
+            "history",
+            ["git_operation_logs"],
+            "started_at",
+            "Git 操作历史",
+        ),
+    ],
+)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def init_database(user_id: str) -> None:
+    with user_tool_connection_context(user_id, TOOL_ID) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS git_repositories (
+                id TEXT PRIMARY KEY,
+                server_id TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                deploy_key_id TEXT NOT NULL DEFAULT '',
+                default_branch TEXT NOT NULL DEFAULT '',
+                sync_strategy TEXT NOT NULL DEFAULT 'merge',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(server_id, repo_path)
+            );
+            CREATE TABLE IF NOT EXISTS git_operation_logs (
+                id TEXT PRIMARY KEY,
+                repo_id TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                status TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                started_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_git_logs_repo_time
+                ON git_operation_logs(repo_id, started_at);
+            CREATE TABLE IF NOT EXISTS git_rebase_plans (
+                repo_id TEXT PRIMARY KEY,
+                base_ref TEXT NOT NULL,
+                head_ref TEXT NOT NULL,
+                original_head TEXT NOT NULL,
+                todo_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS git_ui_prefs (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+    _initialized_dbs.add(user_id)
+
+
+# ============================================================
+# SSH transport
+# ============================================================
+
+
+@dataclass
+class ExecResult:
+    out: str
+    err: str
+    code: int
+    truncated: bool = False
+
+
+class _SshSession:
+    def __init__(self, lease: Any) -> None:
+        self.lease = lease
+
+    def exec(self, command: str, timeout: int = DEFAULT_TIMEOUT, max_output: int = MAX_OUTPUT) -> ExecResult:
+        _, stdout, stderr = self.lease.exec_command(command, timeout=timeout)
+        channel = stdout.channel
+        chunks = bytearray()
+        truncated = False
+        while len(chunks) < max_output:
+            chunk = stdout.read(min(65536, max_output - len(chunks)))
+            if not chunk:
+                break
+            chunks.extend(chunk)
+        if len(chunks) >= max_output:
+            extra = stdout.read(1)
+            if extra:
+                truncated = True
+                try:
+                    channel.close()
+                except Exception:
+                    pass
+        err = stderr.read(65536).decode("utf-8", errors="replace")
+        try:
+            code = channel.recv_exit_status()
+        except Exception:
+            code = -1 if truncated else 1
+        return ExecResult(
+            out=chunks.decode("utf-8", errors="replace"),
+            err=err,
+            code=code,
+            truncated=truncated,
+        )
+
+    def write_bytes(self, path: str, data: bytes, mode: int = 0o600) -> None:
+        sftp = self.lease.open_sftp()
+        try:
+            with sftp.open(path, "wb") as handle:
+                handle.write(data)
+            sftp.chmod(path, mode)
+        finally:
+            sftp.close()
+
+    def read_bytes(self, path: str, max_bytes: int) -> bytes:
+        sftp = self.lease.open_sftp()
+        try:
+            stat = sftp.stat(path)
+            if stat.st_size is not None and stat.st_size > max_bytes:
+                raise ToolboxError(
+                    "FILE_TOO_LARGE",
+                    f"文件超过大小限制（{max_bytes // 1024} KiB）",
+                    status_code=400,
+                    tool_id=TOOL_ID,
+                )
+            with sftp.open(path, "rb") as handle:
+                return handle.read(max_bytes + 1)
+        finally:
+            sftp.close()
+
+    def remove_path(self, path: str) -> None:
+        sftp = self.lease.open_sftp()
+        try:
+            try:
+                sftp.remove(path)
+            except Exception:
+                pass
+        finally:
+            sftp.close()
+
+
+def _ssh_spec(user: User, server_id: str, timeout: int = 20) -> SSHConnectionSpec:
+    try:
+        import paramiko
+    except ImportError as exc:  # pragma: no cover - handled by platform pool too
+        raise ToolboxError(
+            "SSH_DEPENDENCY_MISSING",
+            "缺少 paramiko 依赖，无法执行 SSH 命令",
+            status_code=500,
+            tool_id=TOOL_ID,
+        ) from exc
+
+    credentials = ssh_server_service.get_server_credentials(server_id, user)
+    auth_type = credentials["auth_type"]
+    if auth_type == "private_key":
+        pkey = ssh_server_service.load_private_key(
+            credentials["private_key"], credentials["private_key_passphrase"], paramiko
+        )
+        fingerprint = ssh_connection_service.auth_fingerprint(
+            auth_type, credentials["private_key"], credentials["private_key_passphrase"]
+        )
+        return SSHConnectionSpec(
+            tool_id=TOOL_ID,
+            server_id=server_id,
+            host=credentials["host"],
+            port=int(credentials["port"]),
+            username=credentials["ssh_username"],
+            auth_fingerprint=fingerprint,
+            pkey=pkey,
+            connect_timeout=timeout,
+        )
+    return SSHConnectionSpec(
+        tool_id=TOOL_ID,
+        server_id=server_id,
+        host=credentials["host"],
+        port=int(credentials["port"]),
+        username=credentials["ssh_username"],
+        auth_fingerprint=ssh_connection_service.auth_fingerprint(auth_type, credentials["ssh_password"]),
+        password=credentials["ssh_password"],
+        connect_timeout=timeout,
+    )
+
+
+@contextmanager
+def _transport(user: User, server_id: str) -> Iterator[Any]:
+    spec = _ssh_spec(user, server_id)
+    with ssh_connection_service.borrowed_client(spec) as lease:
+        yield _SshSession(lease)
+
+
+# ============================================================
+# Command helpers
+# ============================================================
+
+
+def _q(value: Any) -> str:
+    return shlex.quote(str(value))
+
+
+def _build_command(
+    *,
+    repo_path: str | None,
+    args: list[str],
+    env: dict[str, str] | None = None,
+    key_path: str | None = None,
+) -> str:
+    envs: dict[str, str] = {"GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true", "LC_ALL": "C"}
+    if key_path:
+        ssh_command = (
+            f"ssh -i {_q(key_path)} -o IdentitiesOnly=yes -o BatchMode=yes "
+            "-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null"
+        )
+        envs["GIT_SSH_COMMAND"] = ssh_command
+    if env:
+        envs.update(env)
+    env_part = " ".join(f"{name}={_q(value)}" for name, value in envs.items())
+    parts = ["git", "--no-pager"]
+    if repo_path is not None:
+        parts += ["-C", _q(repo_path)]
+    parts += [_q(arg) for arg in args]
+    return f"{env_part} {' '.join(parts)}"
+
+
+def _sanitize(text: str, limit: int = 600) -> str:
+    text = re.sub(rf"/tmp/{TEMP_PREFIX}[A-Za-z0-9/_.-]+", "<temp>", text or "")
+    text = re.sub(r"(?i)(password|token|authorization)\s*[:=]\s*\S+", r"\1=<redacted>", text)
+    text = text.strip()
+    return text[:limit]
+
+
+def _git_error(result: ExecResult) -> ToolboxError:
+    raw = (result.err or result.out or "Git 命令失败").strip()
+    low = raw.lower()
+    message = _sanitize(raw)
+    if result.code == 127 or "git: command not found" in low or "git: not found" in low:
+        return ToolboxError("GIT_NOT_AVAILABLE", "服务器未安装 git 或 git 不在 PATH 中", status_code=400, tool_id=TOOL_ID)
+    if "not a git repository" in low or "cannot change to" in low or "does not exist" in low:
+        return ToolboxError("REPO_NOT_FOUND", "仓库路径不存在或不是 Git 仓库", status_code=404, tool_id=TOOL_ID, extra={"detail": message})
+    if "index.lock" in low:
+        return ToolboxError("REPO_BUSY", "仓库存在未释放的 index.lock，或正在执行其他操作", status_code=409, tool_id=TOOL_ID)
+    if "permission denied" in low and "publickey" in low:
+        return ToolboxError("REMOTE_AUTH_FAILED", "远端认证失败，请检查 Deploy Key 权限", status_code=502, tool_id=TOOL_ID)
+    if "host key verification failed" in low or "could not read from remote repository" in low:
+        return ToolboxError("REMOTE_AUTH_FAILED", "无法访问远端仓库，请检查远端地址、网络或 Deploy Key", status_code=502, tool_id=TOOL_ID, extra={"detail": message})
+    if "please tell me who you are" in low:
+        return ToolboxError("GIT_IDENTITY_MISSING", "服务器上的 Git 未配置 user.name / user.email", status_code=400, tool_id=TOOL_ID)
+    if "non-fast-forward" in low or "fetch first" in low or "rejected" in low:
+        return ToolboxError("PUSH_REJECTED", "推送被拒绝：远端包含本地没有的提交，请先拉取同步", status_code=409, tool_id=TOOL_ID, extra={"detail": message})
+    if "timed out" in low or "timeout" in low:
+        return ToolboxError("GIT_TIMEOUT", "Git 操作超时", status_code=504, tool_id=TOOL_ID)
+    code = "GIT_COMMAND_FAILED"
+    if "conflict" in low or "needs merge" in low or "unmerged" in low:
+        code = "GIT_CONFLICT"
+    return ToolboxError(code, message or "Git 命令失败", status_code=400, tool_id=TOOL_ID)
+
+
+def _run_git(
+    tr: Any,
+    repo_path: str | None,
+    args: list[str],
+    *,
+    timeout: int = DEFAULT_TIMEOUT,
+    env: dict[str, str] | None = None,
+    key_path: str | None = None,
+    allow_fail: bool = False,
+    max_output: int = MAX_OUTPUT,
+) -> ExecResult:
+    command = _build_command(repo_path=repo_path, args=args, env=env, key_path=key_path)
+    try:
+        result = tr.exec(command, timeout=timeout, max_output=max_output)
+    except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, ToolboxError):
+            raise
+        low = str(exc).lower()
+        if "timeout" in low or "timed out" in low:
+            raise ToolboxError("GIT_TIMEOUT", "Git 操作超时", status_code=504, tool_id=TOOL_ID) from exc
+        ssh_connection_service.invalidate(tool_id=TOOL_ID)
+        raise ToolboxError("SSH_COMMAND_FAILED", _sanitize(str(exc)) or "SSH 命令执行失败", status_code=502, tool_id=TOOL_ID) from exc
+    if result.truncated and not allow_fail:
+        # Most commands tolerate truncated output; only large diffs/files are
+        # explicitly capped by their calling endpoints.
+        pass
+    if result.code != 0 and not allow_fail:
+        raise _git_error(result)
+    return result
+
+
+def _run_shell(tr: Any, command: str, *, timeout: int = DEFAULT_TIMEOUT, max_output: int = 65536) -> ExecResult:
+    try:
+        return tr.exec(command, timeout=timeout, max_output=max_output)
+    except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, ToolboxError):
+            raise
+        raise ToolboxError("SSH_COMMAND_FAILED", _sanitize(str(exc)) or "SSH 命令执行失败", status_code=502, tool_id=TOOL_ID) from exc
+
+
+@contextmanager
+def _deploy_key_file(tr: Any, user: User, key_id: str) -> Iterator[str | None]:
+    if not key_id:
+        yield None
+        return
+    private_key = github_key_service.get_private_key(key_id, user)
+    path = f"/tmp/{TEMP_PREFIX}{uuid.uuid4().hex}.key"
+    try:
+        tr.write_bytes(path, (private_key.rstrip("\n") + "\n").encode("utf-8"), 0o600)
+    except Exception as exc:  # noqa: BLE001
+        raise ToolboxError("DEPLOY_KEY_WRITE_FAILED", "无法在服务器上准备 Deploy Key", status_code=502, tool_id=TOOL_ID) from exc
+    try:
+        yield path
+    finally:
+        try:
+            tr.remove_path(path)
+        except Exception:
+            pass
+
+
+def _validate_deploy_key(user: User, key_id: str) -> str:
+    key_id = (key_id or "").strip()
+    if not key_id:
+        return ""
+    keys = github_key_service.list_keys(user)
+    if not any(item["id"] == key_id for item in keys):
+        raise ToolboxError("DEPLOY_KEY_NOT_FOUND", "Deploy Key 不存在或不属于当前用户", status_code=404, tool_id=TOOL_ID)
+    return key_id
+
+
+# ============================================================
+# Validation helpers
+# ============================================================
+
+_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@{}~^+-]*$")
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{4,40}$")
+_REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
+
+
+def _validate_ref(ref: str, *, field: str = "ref") -> str:
+    value = (ref or "").strip()
+    if not value or value.startswith("-") or value.startswith("/") or value.endswith("/"):
+        raise ToolboxError("INVALID_REF", f"{field} 不合法", status_code=400, tool_id=TOOL_ID)
+    if ".." in value or " " in value or "\n" in value or "\r" in value or "\t" in value:
+        raise ToolboxError("INVALID_REF", f"{field} 不合法", status_code=400, tool_id=TOOL_ID)
+    if not _REF_RE.fullmatch(value):
+        raise ToolboxError("INVALID_REF", f"{field} 包含不支持的字符", status_code=400, tool_id=TOOL_ID)
+    return value
+
+
+def _validate_branch_name(name: str) -> str:
+    value = (name or "").strip()
+    if not _BRANCH_NAME_RE.fullmatch(value) or ".." in value or "//" in value or "@{" in value:
+        raise ToolboxError("INVALID_BRANCH", "分支名称不合法", status_code=400, tool_id=TOOL_ID)
+    return value
+
+
+def _validate_remote_name(name: str) -> str:
+    value = (name or "").strip()
+    if not _REMOTE_NAME_RE.fullmatch(value):
+        raise ToolboxError("INVALID_REMOTE", "远端名称不合法", status_code=400, tool_id=TOOL_ID)
+    return value
+
+
+def _validate_repo_path(path: str) -> str:
+    value = (path or "").strip()
+    if not value or not value.startswith("/") or "\x00" in value or "\n" in value or "\r" in value:
+        raise ToolboxError("INVALID_REPO_PATH", "仓库路径必须是服务器上的绝对路径", status_code=400, tool_id=TOOL_ID)
+    normalized = posixpath.normpath(value)
+    if normalized == "/":
+        raise ToolboxError("INVALID_REPO_PATH", "仓库路径不能是根目录", status_code=400, tool_id=TOOL_ID)
+    return normalized
+
+
+def _validate_remote_url(url: str) -> str:
+    value = (url or "").strip()
+    if not value or value.startswith("-") or "\x00" in value or "\n" in value or "\r" in value:
+        raise ToolboxError("INVALID_REMOTE_URL", "远端地址不合法", status_code=400, tool_id=TOOL_ID)
+    if len(value) > 2000:
+        raise ToolboxError("INVALID_REMOTE_URL", "远端地址过长", status_code=400, tool_id=TOOL_ID)
+    return value
+
+
+def _safe_rel_path(path: str, *, allow_empty: bool = False) -> str:
+    value = (path or "").strip()
+    if not value:
+        if allow_empty:
+            return ""
+        raise ToolboxError("INVALID_PATH", "文件路径不能为空", status_code=400, tool_id=TOOL_ID)
+    if value.startswith("/") or "\\" in value or "\x00" in value or "\n" in value or "\r" in value:
+        raise ToolboxError("INVALID_PATH", "文件路径不合法", status_code=400, tool_id=TOOL_ID)
+    normalized = posixpath.normpath(value)
+    if normalized in {".", ".."} or normalized.startswith("../"):
+        raise ToolboxError("INVALID_PATH", "文件路径不合法", status_code=400, tool_id=TOOL_ID)
+    parts = normalized.split("/")
+    if any(part in {"", ".", "..", ".git"} for part in parts):
+        raise ToolboxError("INVALID_PATH", "文件路径不合法", status_code=400, tool_id=TOOL_ID)
+    return normalized
+
+
+def _remote_path(repo_path: str, rel_path: str) -> str:
+    return posixpath.join(repo_path, rel_path)
+
+
+def _mask_url(url: str) -> str:
+    return re.sub(r"(://)[^/@\s]+@", r"\1***@", url or "")
+
+
+def _sanitize_ref_arg(ref: str) -> str:
+    return ref if ref else "HEAD"
+
+
+# ============================================================
+# Per-user repository records
+# ============================================================
+
+
+def _public_repo(row: Any, server_name: str = "") -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "serverId": row["server_id"],
+        "serverName": server_name,
+        "repoPath": row["repo_path"],
+        "name": row["name"],
+        "deployKeyId": row["deploy_key_id"],
+        "defaultBranch": row["default_branch"],
+        "syncStrategy": row["sync_strategy"],
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
+    }
+
+
+def _server_names(user: User) -> dict[str, str]:
+    try:
+        return {item["id"]: item["name"] for item in ssh_server_service.list_servers(user)}
+    except Exception:
+        return {}
+
+
+def _require_repo(user: User, repo_id: str) -> dict[str, Any]:
+    init_database(user.id)
+    with user_tool_connection_context(user.id, TOOL_ID) as conn:
+        row = conn.execute("SELECT * FROM git_repositories WHERE id=?", (repo_id,)).fetchone()
+    if row is None:
+        raise ToolboxError("REPO_NOT_FOUND", "仓库不存在或无权访问", status_code=404, tool_id=TOOL_ID)
+    return dict(row)
+
+
+@contextmanager
+def _repo_lock(user_id: str, repo_id: str) -> Iterator[None]:
+    with _repo_locks_guard:
+        lock = _repo_locks.setdefault(f"{user_id}:{repo_id}", threading.Lock())
+    if not lock.acquire(blocking=False):
+        raise ToolboxError("REPO_BUSY", "该仓库正在执行其他操作，请稍后再试", status_code=409, tool_id=TOOL_ID)
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _record_log(user_id: str, repo_id: str, operation: str, status: str, summary: str = "") -> None:
+    try:
+        with user_tool_connection_context(user_id, TOOL_ID) as conn:
+            conn.execute(
+                "INSERT INTO git_operation_logs(id, repo_id, operation, status, summary, started_at, finished_at) VALUES(?,?,?,?,?,?,?)",
+                (uuid.uuid4().hex, repo_id, operation, status, _sanitize(summary, 300), _now(), _now()),
+            )
+    except Exception:
+        pass
+
+
+@contextmanager
+def _audited(user: User, repo_id: str, operation: str) -> Iterator[dict[str, Any]]:
+    info: dict[str, Any] = {"summary": ""}
+    try:
+        yield info
+    except ToolboxError as exc:
+        _record_log(user.id, repo_id, operation, "failed", f"{exc.code}: {exc.message}")
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _record_log(user.id, repo_id, operation, "failed", str(exc))
+        raise
+    else:
+        _record_log(user.id, repo_id, operation, "success", info.get("summary", ""))
+
+
+def _require_confirmed(confirmed: bool, action: str) -> None:
+    if not confirmed:
+        raise ToolboxError("CONFIRMATION_REQUIRED", f"执行「{action}」需要二次确认", status_code=400, tool_id=TOOL_ID)
+
+
+def list_servers(user: User) -> list[dict[str, Any]]:
+    servers = ssh_server_service.list_servers(user)
+    return [
+        {
+            "id": item["id"],
+            "name": item["name"],
+            "host": item["host"],
+            "port": item["port"],
+            "sshUsername": item["sshUsername"],
+            "authType": item["authType"],
+        }
+        for item in servers
+        if item.get("enabled", True)
+    ]
+
+
+def list_repositories(user: User) -> list[dict[str, Any]]:
+    init_database(user.id)
+    names = _server_names(user)
+    with user_tool_connection_context(user.id, TOOL_ID) as conn:
+        rows = conn.execute("SELECT * FROM git_repositories ORDER BY updated_at DESC, name COLLATE NOCASE").fetchall()
+    return [_public_repo(row, names.get(row["server_id"], "")) for row in rows]
+
+
+def _insert_repo(
+    user: User,
+    *,
+    server_id: str,
+    repo_path: str,
+    name: str,
+    deploy_key_id: str,
+    default_branch: str,
+    sync_strategy: str,
+) -> dict[str, Any]:
+    init_database(user.id)
+    repo_id = uuid.uuid4().hex
+    now = _now()
+    try:
+        with user_tool_connection_context(user.id, TOOL_ID) as conn:
+            conn.execute(
+                """INSERT INTO git_repositories
+                   (id, server_id, repo_path, name, deploy_key_id, default_branch, sync_strategy, created_at, updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                (repo_id, server_id, repo_path, name, deploy_key_id, default_branch, sync_strategy, now, now),
+            )
+            row = conn.execute("SELECT * FROM git_repositories WHERE id=?", (repo_id,)).fetchone()
+    except Exception as exc:
+        if "unique" in str(exc).lower():
+            raise ToolboxError("REPO_ALREADY_REGISTERED", "该服务器上的这个仓库已经注册", status_code=409, tool_id=TOOL_ID) from exc
+        raise
+    names = _server_names(user)
+    return _public_repo(row, names.get(server_id, ""))
+
+
+def _inspect_repo_path(tr: Any, path: str) -> str:
+    check = _run_shell(tr, f"cd {_q(path)} 2>/dev/null && pwd -P")
+    if check.code != 0 or not check.out.strip():
+        raise ToolboxError("INVALID_REPO_PATH", "服务器上不存在该目录", status_code=400, tool_id=TOOL_ID)
+    real_path = check.out.strip().splitlines()[-1]
+    inside = _run_git(tr, real_path, ["rev-parse", "--is-inside-work-tree"], allow_fail=True)
+    if inside.code != 0 or inside.out.strip() != "true":
+        raise ToolboxError("INVALID_REPO_PATH", "该路径不是 Git 工作仓库（不支持裸仓库）", status_code=400, tool_id=TOOL_ID)
+    toplevel = _run_git(tr, real_path, ["rev-parse", "--show-toplevel"])
+    top = toplevel.out.strip().splitlines()[-1]
+    if posixpath.normpath(path) != posixpath.normpath(top):
+        raise ToolboxError("INVALID_REPO_PATH", "请填写仓库根目录路径", status_code=400, tool_id=TOOL_ID)
+    return top
+
+
+def create_repository(
+    user: User,
+    *,
+    server_id: str,
+    repo_path: str,
+    name: str,
+    deploy_key_id: str = "",
+    default_branch: str = "",
+    sync_strategy: str = "merge",
+) -> dict[str, Any]:
+    server_id = (server_id or "").strip()
+    if not server_id:
+        raise ToolboxError("INVALID_INPUT", "请选择 SSH 服务器", status_code=400, tool_id=TOOL_ID)
+    ssh_server_service.get_server(server_id, user)
+    normalized_path = _validate_repo_path(repo_path)
+    deploy_key_id = _validate_deploy_key(user, deploy_key_id)
+    sync_strategy = sync_strategy if sync_strategy in SYNC_STRATEGIES else "merge"
+    default_branch = _validate_branch_name(default_branch) if default_branch else ""
+    display_name = (name or "").strip()[:120] or posixpath.basename(normalized_path.rstrip("/")) or "git-repo"
+    with _transport(user, server_id) as tr:
+        real_path = _inspect_repo_path(tr, normalized_path)
+        if posixpath.normpath(real_path) != normalized_path:
+            normalized_path = real_path
+    repo = _insert_repo(
+        user,
+        server_id=server_id,
+        repo_path=normalized_path,
+        name=display_name,
+        deploy_key_id=deploy_key_id,
+        default_branch=default_branch,
+        sync_strategy=sync_strategy,
+    )
+    _record_log(user.id, repo["id"], "register", "success", f"{server_id}:{normalized_path}")
+    return repo
+
+
+def clone_repository(
+    user: User,
+    *,
+    server_id: str,
+    repo_path: str,
+    remote_url: str,
+    deploy_key_id: str = "",
+    name: str = "",
+    default_branch: str = "",
+    sync_strategy: str = "merge",
+) -> dict[str, Any]:
+    server_id = (server_id or "").strip()
+    if not server_id:
+        raise ToolboxError("INVALID_INPUT", "请选择 SSH 服务器", status_code=400, tool_id=TOOL_ID)
+    ssh_server_service.get_server(server_id, user)
+    target = _validate_repo_path(repo_path)
+    url = _validate_remote_url(remote_url)
+    deploy_key_id = _validate_deploy_key(user, deploy_key_id)
+    if not deploy_key_id:
+        raise ToolboxError("DEPLOY_KEY_REQUIRED", "克隆仓库需要选择一个 Deploy Key", status_code=400, tool_id=TOOL_ID)
+    display_name = (name or "").strip()[:120] or posixpath.basename(target.rstrip("/")) or "git-repo"
+    parent = posixpath.dirname(target) or "/"
+    with _transport(user, server_id) as tr:
+        mkdir = _run_shell(tr, f"mkdir -p -- {_q(parent)}")
+        if mkdir.code != 0:
+            raise ToolboxError("CLONE_FAILED", _sanitize(mkdir.err or mkdir.out) or "无法创建目标父目录", status_code=400, tool_id=TOOL_ID)
+        with _deploy_key_file(tr, user, deploy_key_id) as key_path:
+            result = _run_git(
+                tr,
+                None,
+                ["clone", "--", url, target],
+                timeout=NETWORK_TIMEOUT,
+                key_path=key_path,
+                allow_fail=True,
+            )
+        if result.code != 0:
+            raise _git_error(result)
+        real_path = _inspect_repo_path(tr, target)
+        if not default_branch:
+            branch = _run_git(tr, real_path, ["symbolic-ref", "--short", "HEAD"], allow_fail=True)
+            if branch.code == 0:
+                default_branch = branch.out.strip()
+    repo = _insert_repo(
+        user,
+        server_id=server_id,
+        repo_path=real_path,
+        name=display_name,
+        deploy_key_id=deploy_key_id,
+        default_branch=default_branch,
+        sync_strategy=sync_strategy if sync_strategy in SYNC_STRATEGIES else "merge",
+    )
+    _record_log(user.id, repo["id"], "clone", "success", f"{url} -> {real_path}")
+    return repo
+
+
+def get_repository(user: User, repo_id: str) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    names = _server_names(user)
+    return _public_repo(repo, names.get(repo["server_id"], ""))
+
+
+def update_repository(user: User, repo_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    name = str(payload.get("name", repo["name"])).strip()[:120]
+    if not name:
+        raise ToolboxError("INVALID_INPUT", "仓库显示名不能为空", status_code=400, tool_id=TOOL_ID)
+    deploy_key_id = _validate_deploy_key(user, str(payload.get("deployKeyId", repo["deploy_key_id"])))
+    default_branch_raw = payload.get("defaultBranch", repo["default_branch"])
+    default_branch = _validate_branch_name(str(default_branch_raw)) if default_branch_raw else ""
+    sync_strategy = str(payload.get("syncStrategy", repo["sync_strategy"]))
+    if sync_strategy not in SYNC_STRATEGIES:
+        raise ToolboxError("INVALID_SYNC_STRATEGY", "同步策略不合法", status_code=400, tool_id=TOOL_ID)
+    with user_tool_connection_context(user.id, TOOL_ID) as conn:
+        conn.execute(
+            "UPDATE git_repositories SET name=?, deploy_key_id=?, default_branch=?, sync_strategy=?, updated_at=? WHERE id=?",
+            (name, deploy_key_id, default_branch, sync_strategy, _now(), repo["id"]),
+        )
+        row = conn.execute("SELECT * FROM git_repositories WHERE id=?", (repo["id"],)).fetchone()
+    _record_log(user.id, repo["id"], "update", "success", f"name={name}")
+    return _public_repo(row, _server_names(user).get(repo["server_id"], ""))
+
+
+def delete_repository(user: User, repo_id: str, *, delete_on_server: bool = False, confirmed: bool = False) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    if delete_on_server:
+        _require_confirmed(confirmed, "删除服务器上的仓库目录")
+        with _repo_lock(user.id, repo_id):
+            with _transport(user, repo["server_id"]) as tr:
+                check = _run_shell(tr, f"test -d {_q(repo['repo_path'])}")
+                if check.code == 0:
+                    marker = posixpath.join(repo["repo_path"], ".git")
+                    has_git = _run_shell(tr, f"test -e {_q(marker)}")
+                    if has_git.code != 0:
+                        raise ToolboxError("INVALID_REPO_PATH", "目标目录缺少 .git，拒绝删除", status_code=400, tool_id=TOOL_ID)
+                    result = _run_shell(tr, f"rm -rf -- {_q(repo['repo_path'])}")
+                    if result.code != 0:
+                        raise ToolboxError("DELETE_FAILED", _sanitize(result.err or result.out) or "删除服务器仓库失败", status_code=400, tool_id=TOOL_ID)
+        _record_log(user.id, repo_id, "delete-repo", "success", f"server_dir={repo['repo_path']}")
+    with user_tool_connection_context(user.id, TOOL_ID) as conn:
+        conn.execute("DELETE FROM git_repositories WHERE id=?", (repo_id,))
+        conn.execute("DELETE FROM git_rebase_plans WHERE repo_id=?", (repo_id,))
+    if not delete_on_server:
+        _record_log(user.id, repo_id, "unregister", "success", repo["repo_path"])
+    return {"deleted": True, "removedOnServer": delete_on_server}
+
+
+# ============================================================
+# Status / operation parsing
+# ============================================================
+
+
+def _parse_status(output: str) -> dict[str, Any]:
+    branch = ""
+    detached = False
+    upstream = ""
+    ahead = 0
+    behind = 0
+    files: list[dict[str, Any]] = []
+    tokens = output.split("\0")
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if not token:
+            continue
+        if token.startswith("## "):
+            line = token[3:].strip()
+            if line.startswith("No commits yet on "):
+                branch = line[len("No commits yet on "):]
+                continue
+            if line.startswith("HEAD (no branch)"):
+                detached = True
+                continue
+            track = ""
+            if line.endswith("]") and " [" in line:
+                line, track = line.rsplit(" [", 1)
+                track = track[:-1]
+            if "..." in line:
+                head, upstream = line.split("...", 1)
+                branch = head
+            else:
+                branch = line
+            match_ahead = re.search(r"ahead (\d+)", track)
+            match_behind = re.search(r"behind (\d+)", track)
+            ahead = int(match_ahead.group(1)) if match_ahead else 0
+            behind = int(match_behind.group(1)) if match_behind else 0
+            continue
+        if len(token) < 4:
+            continue
+        xy = token[:2]
+        path = token[3:]
+        old_path = None
+        if xy[0] in {"R", "C"} or xy[1] in {"R", "C"}:
+            if index < len(tokens):
+                old_path = tokens[index]
+                index += 1
+        staged = xy[0] not in {" ", "?"}
+        unstaged = xy[1] not in {" ", "?"}
+        untracked = xy == "??"
+        conflicted = xy in CONFLICT_STATUSES or "U" in xy
+        files.append(
+            {
+                "path": path,
+                "oldPath": old_path,
+                "indexStatus": xy[0],
+                "worktreeStatus": xy[1],
+                "staged": staged,
+                "unstaged": unstaged,
+                "untracked": untracked,
+                "conflicted": conflicted,
+            }
+        )
+    return {
+        "branch": branch,
+        "detached": detached,
+        "upstream": upstream,
+        "ahead": ahead,
+        "behind": behind,
+        "files": files,
+        "clean": len(files) == 0,
+        "conflictedCount": sum(1 for item in files if item["conflicted"]),
+    }
+
+
+def _operation_kind(tr: Any, repo_path: str) -> str:
+    script = (
+        f"gd=$(git -C {_q(repo_path)} rev-parse --absolute-git-dir 2>/dev/null) || exit 0; "
+        'if [ -d "$gd/rebase-merge" ] || [ -d "$gd/rebase-apply" ]; then echo rebase; '
+        'elif [ -f "$gd/MERGE_HEAD" ]; then echo merge; '
+        'elif [ -f "$gd/CHERRY_PICK_HEAD" ]; then echo cherry-pick; '
+        'elif [ -f "$gd/REVERT_HEAD" ]; then echo revert; '
+        "fi"
+    )
+    result = _run_shell(tr, script, max_output=1024)
+    kind = result.out.strip()
+    return kind if kind in {"rebase", "merge", "cherry-pick", "revert"} else "none"
+
+
+def _get_status(tr: Any, repo_path: str) -> dict[str, Any]:
+    result = _run_git(tr, repo_path, ["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all"])
+    return _parse_status(result.out)
+
+
+def _operation_payload(tr: Any, repo_path: str, status: dict[str, Any] | None = None) -> dict[str, Any]:
+    status = status or _get_status(tr, repo_path)
+    kind = _operation_kind(tr, repo_path)
+    conflicts = [item for item in status["files"] if item["conflicted"]]
+    return {
+        "kind": kind,
+        "inProgress": kind != "none",
+        "conflicts": conflicts,
+        "conflictCount": len(conflicts),
+        "canContinue": kind != "none" and len(conflicts) == 0,
+        "status": status,
+    }
+
+
+def get_overview(user: User, repo_id: str) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    with _transport(user, repo["server_id"]) as tr:
+        status = _get_status(tr, repo["repo_path"])
+        operation = _operation_payload(tr, repo["repo_path"], status)
+        head_result = _run_git(
+            tr,
+            repo["repo_path"],
+            ["log", "-1", "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s"],
+            allow_fail=True,
+        )
+        head = None
+        if head_result.code == 0 and head_result.out.strip():
+            parts = head_result.out.strip().split("\x1f")
+            if len(parts) >= 5:
+                head = {
+                    "sha": parts[0],
+                    "shortSha": parts[1],
+                    "author": parts[2],
+                    "date": parts[3],
+                    "subject": parts[4],
+                }
+        remotes = _list_remotes(tr, repo["repo_path"])
+    return {
+        "repository": get_repository(user, repo_id),
+        "status": status,
+        "operation": {key: value for key, value in operation.items() if key != "status"},
+        "head": head,
+        "remotes": remotes,
+        "rebasePlan": get_rebase_plan_state(user, repo_id),
+    }
+
+
+def get_status(user: User, repo_id: str) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    with _transport(user, repo["server_id"]) as tr:
+        return _get_status(tr, repo["repo_path"])
+
+
+# ============================================================
+# Diff / files / staging
+# ============================================================
+
+
+def get_diff(
+    user: User,
+    repo_id: str,
+    *,
+    scope: str = "working",
+    path: str = "",
+    ref: str = "",
+) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    rel_path = _safe_rel_path(path, allow_empty=True) if path else ""
+    with _transport(user, repo["server_id"]) as tr:
+        if scope == "working":
+            args = ["diff", "--no-color", "--no-ext-diff"]
+            if rel_path:
+                args += ["--", rel_path]
+        elif scope == "staged":
+            args = ["diff", "--cached", "--no-color", "--no-ext-diff"]
+            if rel_path:
+                args += ["--", rel_path]
+        elif scope == "commit":
+            if not ref:
+                raise ToolboxError("INVALID_REF", "缺少提交引用", status_code=400, tool_id=TOOL_ID)
+            checked = _validate_ref(ref, field="ref")
+            args = ["show", "--format=", "--no-color", "--no-ext-diff", checked]
+            if rel_path:
+                args += ["--", rel_path]
+        elif scope == "range":
+            if ".." not in ref:
+                raise ToolboxError("INVALID_REF", "range 需要形如 base..head 的引用", status_code=400, tool_id=TOOL_ID)
+            left, right = ref.split("..", 1)
+            if left.startswith("."):
+                raise ToolboxError("INVALID_REF", "range 引用不合法", status_code=400, tool_id=TOOL_ID)
+            left = _validate_ref(left, field="baseRef")
+            right = _validate_ref(right.lstrip(".") or "HEAD", field="headRef")
+            args = ["diff", "--no-color", "--no-ext-diff", left, right]
+            if rel_path:
+                args += ["--", rel_path]
+        else:
+            raise ToolboxError("INVALID_SCOPE", "不支持的 diff 范围", status_code=400, tool_id=TOOL_ID)
+        result = _run_git(tr, repo["repo_path"], args, allow_fail=False, max_output=MAX_DIFF_SIZE)
+    return {"scope": scope, "path": rel_path, "diff": result.out, "truncated": result.truncated}
+
+
+def stage_paths(user: User, repo_id: str, paths: list[str]) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    normalized = [_safe_rel_path(path) for path in paths]
+    if not normalized:
+        raise ToolboxError("INVALID_INPUT", "请选择要暂存的文件", status_code=400, tool_id=TOOL_ID)
+    with _repo_lock(user.id, repo_id), _transport(user, repo["server_id"]) as tr:
+        _run_git(tr, repo["repo_path"], ["add", "--", *normalized])
+        status = _get_status(tr, repo["repo_path"])
+    _record_log(user.id, repo_id, "stage", "success", ", ".join(normalized[:20]))
+    return status
+
+
+def unstage_paths(user: User, repo_id: str, paths: list[str]) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    normalized = [_safe_rel_path(path) for path in paths]
+    if not normalized:
+        raise ToolboxError("INVALID_INPUT", "请选择要取消暂存的文件", status_code=400, tool_id=TOOL_ID)
+    with _repo_lock(user.id, repo_id), _transport(user, repo["server_id"]) as tr:
+        has_head = _run_git(tr, repo["repo_path"], ["rev-parse", "--verify", "--quiet", "HEAD"], allow_fail=True)
+        if has_head.code == 0:
+            _run_git(tr, repo["repo_path"], ["reset", "-q", "HEAD", "--", *normalized])
+        else:
+            _run_git(tr, repo["repo_path"], ["rm", "--cached", "-q", "-r", "--", *normalized])
+        status = _get_status(tr, repo["repo_path"])
+    _record_log(user.id, repo_id, "unstage", "success", ", ".join(normalized[:20]))
+    return status
+
+
+def discard_paths(user: User, repo_id: str, paths: list[str], confirmed: bool) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    _require_confirmed(confirmed, "丢弃工作区改动")
+    normalized = [_safe_rel_path(path) for path in paths]
+    if not normalized:
+        raise ToolboxError("INVALID_INPUT", "请选择要丢弃的文件", status_code=400, tool_id=TOOL_ID)
+    with _repo_lock(user.id, repo_id), _transport(user, repo["server_id"]) as tr:
+        status = _get_status(tr, repo["repo_path"])
+        by_path = {item["path"]: item for item in status["files"]}
+        for path in normalized:
+            item = by_path.get(path)
+            if item is None:
+                continue
+            if item["conflicted"]:
+                raise ToolboxError("GIT_CONFLICT", "冲突文件请通过冲突解决流程处理", status_code=400, tool_id=TOOL_ID)
+            if item["untracked"]:
+                _run_git(tr, repo["repo_path"], ["clean", "-f", "-d", "--", path])
+            elif item["staged"] and not item["unstaged"]:
+                _run_git(tr, repo["repo_path"], ["reset", "-q", "HEAD", "--", path], allow_fail=True)
+                _run_git(tr, repo["repo_path"], ["checkout", "--", path])
+            else:
+                _run_git(tr, repo["repo_path"], ["checkout", "--", path])
+        updated = _get_status(tr, repo["repo_path"])
+    _record_log(user.id, repo_id, "discard", "success", ", ".join(normalized[:20]))
+    return updated
+
+
+def _read_remote_file(tr: Any, remote_path: str) -> bytes:
+    try:
+        return tr.read_bytes(remote_path, MAX_FILE_SIZE)
+    except ToolboxError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ToolboxError("FILE_NOT_FOUND", "文件不存在或无法读取", status_code=404, tool_id=TOOL_ID) from exc
+
+
+def _write_remote_file(tr: Any, remote_path: str, content: str, *, mode: int = 0o644) -> None:
+    try:
+        tr.write_bytes(remote_path, content.encode("utf-8"), mode)
+    except Exception as exc:  # noqa: BLE001
+        raise ToolboxError("FILE_WRITE_FAILED", "写入服务器文件失败", status_code=502, tool_id=TOOL_ID) from exc
+
+
+def list_tree(user: User, repo_id: str, *, ref: str = "", path: str = "") -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    checked_ref = _validate_ref(ref or "HEAD", field="ref")
+    rel_path = _safe_rel_path(path, allow_empty=True)
+    treeish = f"{checked_ref}:{rel_path}" if rel_path else checked_ref
+    with _transport(user, repo["server_id"]) as tr:
+        result = _run_git(tr, repo["repo_path"], ["ls-tree", "-z", "-l", treeish], allow_fail=True)
+        if result.code != 0:
+            low = (result.err or result.out).lower()
+            if any(token in low for token in ("not a valid object", "unknown revision", "bad revision", "ambiguous argument", "does not exist")):
+                return {"ref": checked_ref, "path": rel_path, "entries": []}
+            raise _git_error(result)
+    entries: list[dict[str, Any]] = []
+    for item in result.out.split("\0"):
+        if not item:
+            continue
+        meta, _, name = item.partition("\t")
+        parts = meta.split()
+        if len(parts) < 4:
+            continue
+        kind = parts[1]
+        size_text = parts[3]
+        entry_path = f"{rel_path}/{name}" if rel_path else name
+        entries.append(
+            {
+                "name": name,
+                "path": entry_path,
+                "type": "dir" if kind == "tree" else "file",
+                "size": int(size_text) if size_text.isdigit() else None,
+            }
+        )
+    entries.sort(key=lambda item: (0 if item["type"] == "dir" else 1, item["name"].lower()))
+    return {"ref": checked_ref, "path": rel_path, "entries": entries}
+
+
+def get_file(user: User, repo_id: str, *, ref: str = "", path: str = "") -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    rel_path = _safe_rel_path(path)
+    checked_ref = (ref or "HEAD").strip()
+    with _transport(user, repo["server_id"]) as tr:
+        if checked_ref == "WORKING":
+            data = _read_remote_file(tr, _remote_path(repo["repo_path"], rel_path))
+            is_binary = b"\x00" in data[:8192]
+            return {
+                "ref": checked_ref,
+                "path": rel_path,
+                "size": len(data),
+                "binary": is_binary,
+                "editable": not is_binary,
+                "content": "" if is_binary else data.decode("utf-8", errors="replace"),
+                "truncated": False,
+            }
+        checked_ref = _validate_ref(checked_ref, field="ref")
+        spec = f"{checked_ref}:{rel_path}"
+        size_result = _run_git(tr, repo["repo_path"], ["cat-file", "-s", spec], allow_fail=True)
+        if size_result.code != 0:
+            raise _git_error(size_result)
+        size = int(size_result.out.strip() or "0")
+        if size > MAX_FILE_SIZE:
+            return {
+                "ref": checked_ref,
+                "path": rel_path,
+                "size": size,
+                "binary": False,
+                "editable": False,
+                "content": "",
+                "truncated": True,
+            }
+        content_result = _run_git(tr, repo["repo_path"], ["cat-file", "blob", spec], max_output=MAX_FILE_SIZE + 16)
+    content = content_result.out
+    is_binary = "\x00" in content[:4096]
+    return {
+        "ref": checked_ref,
+        "path": rel_path,
+        "size": size,
+        "binary": is_binary,
+        "editable": not is_binary,
+        "content": "" if is_binary else content,
+        "truncated": content_result.truncated,
+    }
+
+
+def save_file(user: User, repo_id: str, *, path: str, content: str) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    rel_path = _safe_rel_path(path)
+    if "\x00" in content:
+        raise ToolboxError("INVALID_FILE_CONTENT", "不支持保存包含二进制内容的文件", status_code=400, tool_id=TOOL_ID)
+    if len(content.encode("utf-8")) > MAX_FILE_SIZE:
+        raise ToolboxError("FILE_TOO_LARGE", f"文件内容超过 {MAX_FILE_SIZE // 1024} KiB 限制", status_code=400, tool_id=TOOL_ID)
+    target = _remote_path(repo["repo_path"], rel_path)
+    parent = posixpath.dirname(target)
+    with _repo_lock(user.id, repo_id), _transport(user, repo["server_id"]) as tr:
+        mkdir = _run_shell(tr, f"mkdir -p -- {_q(parent)}")
+        if mkdir.code != 0:
+            raise ToolboxError("FILE_WRITE_FAILED", "无法创建目标目录", status_code=502, tool_id=TOOL_ID)
+        _write_remote_file(tr, target, content)
+        status = _get_status(tr, repo["repo_path"])
+    _record_log(user.id, repo_id, "save-file", "success", rel_path)
+    return {"path": rel_path, "saved": True, "status": status}
+
+
+def delete_file(user: User, repo_id: str, *, path: str, confirmed: bool) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    _require_confirmed(confirmed, "删除工作区文件")
+    rel_path = _safe_rel_path(path)
+    target = _remote_path(repo["repo_path"], rel_path)
+    with _repo_lock(user.id, repo_id), _transport(user, repo["server_id"]) as tr:
+        check = _run_shell(tr, f"test -f {_q(target)}")
+        if check.code != 0:
+            raise ToolboxError("FILE_NOT_FOUND", "文件不存在", status_code=404, tool_id=TOOL_ID)
+        tr.remove_path(target)
+        status = _get_status(tr, repo["repo_path"])
+    _record_log(user.id, repo_id, "delete-file", "success", rel_path)
+    return {"path": rel_path, "deleted": True, "status": status}
+
+
+# ============================================================
+# Commits / history / stash / reset / revert
+# ============================================================
+
+
+def create_commit(user: User, repo_id: str, *, message: str, amend: bool = False) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    text = (message or "").strip()
+    if not text:
+        raise ToolboxError("INVALID_INPUT", "提交信息不能为空", status_code=400, tool_id=TOOL_ID)
+    if len(text) > 5000:
+        raise ToolboxError("INVALID_INPUT", "提交信息过长", status_code=400, tool_id=TOOL_ID)
+    args = ["commit", "-m", text]
+    if amend:
+        args.append("--amend")
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "amend" if amend else "commit") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            result = _run_git(tr, repo["repo_path"], args)
+            head = _run_git(tr, repo["repo_path"], ["rev-parse", "HEAD"])
+            status = _get_status(tr, repo["repo_path"])
+        audit["summary"] = text.splitlines()[0]
+    return {"sha": head.out.strip(), "status": status, "output": result.out.strip()[:1000]}
+
+
+def list_commits(
+    user: User,
+    repo_id: str,
+    *,
+    ref: str = "",
+    page: int = 1,
+    page_size: int = 30,
+    author: str = "",
+    since: str = "",
+    until: str = "",
+    path: str = "",
+    query: str = "",
+) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    page = max(1, int(page))
+    page_size = max(1, min(100, int(page_size)))
+    checked_ref = _validate_ref(ref or "HEAD", field="ref")
+    rel_path = _safe_rel_path(path, allow_empty=True) if path else ""
+    args = [
+        "log",
+        f"--skip={(page - 1) * page_size}",
+        f"--max-count={page_size + 1}",
+        "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%D%x1f%s%x1e",
+    ]
+    if author:
+        args += ["--author", author[:200]]
+    if since:
+        args += ["--since", since[:64]]
+    if until:
+        args += ["--until", until[:64]]
+    if query:
+        args += ["--grep", query[:200]]
+    args.append(checked_ref)
+    if rel_path:
+        args += ["--", rel_path]
+    with _transport(user, repo["server_id"]) as tr:
+        result = _run_git(tr, repo["repo_path"], args, allow_fail=True)
+    if result.code != 0:
+        low = (result.err or result.out).lower()
+        if any(token in low for token in ("does not have any commits", "unknown revision", "bad revision", "ambiguous argument")):
+            return {"items": [], "page": page, "pageSize": page_size, "hasMore": False}
+        raise _git_error(result)
+    items = _parse_commits(result.out)
+    has_more = len(items) > page_size
+    items = items[:page_size]
+    return {"items": items, "page": page, "pageSize": page_size, "hasMore": has_more}
+
+
+def _parse_commits(output: str) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for record in output.split("\x1e"):
+        record = record.strip("\n")
+        if not record:
+            continue
+        parts = record.split("\x1f")
+        if len(parts) < 8:
+            continue
+        decorations = [item.strip() for item in parts[6].split(",") if item.strip()]
+        items.append(
+            {
+                "sha": parts[0],
+                "shortSha": parts[1],
+                "author": parts[2],
+                "authorEmail": parts[3],
+                "date": parts[4],
+                "parents": [parent for parent in parts[5].split() if parent],
+                "refs": decorations,
+                "subject": parts[7],
+                "message": parts[7],
+            }
+        )
+    return items
+
+
+def get_commit(user: User, repo_id: str, sha: str) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    if not _SHA_RE.fullmatch((sha or "").strip()):
+        raise ToolboxError("INVALID_REF", "提交哈希不合法", status_code=400, tool_id=TOOL_ID)
+    sha = sha.strip()
+    with _transport(user, repo["server_id"]) as tr:
+        detail = _run_git(tr, repo["repo_path"], ["show", "-s", "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%D%x1f%B", sha])
+        files_result = _run_git(
+            tr,
+            repo["repo_path"],
+            ["show", "--name-status", "--format=", "-M", sha],
+            max_output=MAX_OUTPUT,
+        )
+        diff_result = _run_git(tr, repo["repo_path"], ["show", "--format=", "--no-color", "--no-ext-diff", "-M", sha], max_output=MAX_DIFF_SIZE)
+    parts = detail.out.split("\x1f")
+    if len(parts) < 8:
+        raise ToolboxError("COMMIT_NOT_FOUND", "提交不存在", status_code=404, tool_id=TOOL_ID)
+    files: list[dict[str, str]] = []
+    for line in files_result.out.splitlines():
+        if not line.strip():
+            continue
+        pieces = line.split("\t")
+        if len(pieces) >= 2:
+            status = pieces[0]
+            if status.startswith(("R", "C")) and len(pieces) >= 3:
+                files.append({"status": status, "path": pieces[2], "oldPath": pieces[1]})
+            else:
+                files.append({"status": status, "path": pieces[1]})
+    return {
+        "sha": parts[0],
+        "shortSha": parts[1],
+        "author": parts[2],
+        "authorEmail": parts[3],
+        "date": parts[4],
+        "parents": [item for item in parts[5].split() if item],
+        "refs": [item.strip() for item in parts[6].split(",") if item.strip()],
+        "message": parts[7].strip(),
+        "files": files,
+        "diff": diff_result.out,
+        "diffTruncated": diff_result.truncated,
+    }
+
+
+def reset_repo(user: User, repo_id: str, *, ref: str, mode: str, confirmed: bool) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    if mode not in {"soft", "mixed", "hard"}:
+        raise ToolboxError("INVALID_RESET_MODE", "重置模式只能为 soft / mixed / hard", status_code=400, tool_id=TOOL_ID)
+    if mode == "hard":
+        _require_confirmed(confirmed, "git reset --hard")
+    checked_ref = _validate_ref(ref, field="ref")
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, f"reset-{mode}") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            result = _run_git(tr, repo["repo_path"], ["reset", f"--{mode}", checked_ref])
+            status = _get_status(tr, repo["repo_path"])
+        audit["summary"] = f"{mode} -> {checked_ref}"
+    return {"status": status, "output": result.out.strip()[:1000]}
+
+
+def revert_commit(user: User, repo_id: str, sha: str) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    if not _SHA_RE.fullmatch((sha or "").strip()):
+        raise ToolboxError("INVALID_REF", "提交哈希不合法", status_code=400, tool_id=TOOL_ID)
+    sha = sha.strip()
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "revert") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            result = _run_git(tr, repo["repo_path"], ["revert", "--no-edit", sha], allow_fail=True)
+            operation = _operation_payload(tr, repo["repo_path"])
+        if result.code != 0 and operation["kind"] != "revert":
+            raise _git_error(result)
+        audit["summary"] = sha
+    return {"status": "conflict" if operation["conflicts"] or operation["kind"] == "revert" else "ok", "operation": {key: value for key, value in operation.items() if key != "status"}}
+
+
+def _list_stashes_tr(tr: Any, repo_path: str) -> list[dict[str, Any]]:
+    result = _run_git(tr, repo_path, ["stash", "list", "--format=%gd%x1f%aI%x1f%s"], allow_fail=True)
+    if result.code != 0:
+        return []
+    items = []
+    for index, line in enumerate(result.out.splitlines()):
+        parts = line.split("\x1f")
+        if len(parts) >= 3:
+            items.append({"index": index, "ref": parts[0], "date": parts[1], "message": parts[2]})
+    return items
+
+
+def list_stashes(user: User, repo_id: str) -> list[dict[str, Any]]:
+    repo = _require_repo(user, repo_id)
+    with _transport(user, repo["server_id"]) as tr:
+        return _list_stashes_tr(tr, repo["repo_path"])
+
+
+def create_stash(user: User, repo_id: str, *, message: str = "") -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    args = ["stash", "push"]
+    if (message or "").strip():
+        args += ["-m", message.strip()[:300]]
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "stash-push") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            result = _run_git(tr, repo["repo_path"], args)
+            stashes = _list_stashes_tr(tr, repo["repo_path"])
+        audit["summary"] = message[:100]
+    return {"stashes": stashes, "output": result.out.strip()[:500]}
+
+
+def _stash_ref(index: int) -> str:
+    if index < 0 or index > 9999:
+        raise ToolboxError("INVALID_STASH", "stash 序号不合法", status_code=400, tool_id=TOOL_ID)
+    return f"stash@{{{index}}}"
+
+
+def apply_stash(user: User, repo_id: str, index: int, pop: bool = False) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    ref = _stash_ref(int(index))
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "stash-pop" if pop else "stash-apply") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            result = _run_git(tr, repo["repo_path"], ["stash", "pop" if pop else "apply", ref], allow_fail=True)
+            status = _get_status(tr, repo["repo_path"])
+        if result.code != 0:
+            raise _git_error(result)
+        audit["summary"] = ref
+    return {"status": status}
+
+
+def drop_stash(user: User, repo_id: str, index: int) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    ref = _stash_ref(int(index))
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "stash-drop") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            _run_git(tr, repo["repo_path"], ["stash", "drop", ref])
+            stashes = _list_stashes_tr(tr, repo["repo_path"])
+        audit["summary"] = ref
+    return {"stashes": stashes}
+
+
+# ============================================================
+# Branches / tags / merge
+# ============================================================
+
+
+def _list_branches_tr(tr: Any, repo_path: str) -> list[dict[str, Any]]:
+    result = _run_git(
+        tr,
+        repo_path,
+        [
+            "for-each-ref",
+            "--format=%(refname)%1f%(refname:short)%1f%(objectname:short)%1f%(upstream:short)%1f%(upstream:track)%1f%(committerdate:iso-strict)%1f%(contents:subject)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )
+    status = _get_status(tr, repo_path)
+    current = status["branch"] if not status["detached"] else ""
+    branches: list[dict[str, Any]] = []
+    for line in result.out.splitlines():
+        parts = line.split("\x1f")
+        if len(parts) < 7:
+            continue
+        full_ref, name = parts[0], parts[1]
+        if name.endswith("/HEAD") or full_ref.endswith("/HEAD"):
+            continue
+        remote = full_ref.startswith("refs/remotes/")
+        track = parts[4]
+        ahead_match = re.search(r"ahead (\d+)", track)
+        behind_match = re.search(r"behind (\d+)", track)
+        branches.append(
+            {
+                "name": name,
+                "fullRef": full_ref,
+                "remote": remote,
+                "current": not remote and name == current,
+                "sha": parts[2],
+                "upstream": parts[3],
+                "ahead": int(ahead_match.group(1)) if ahead_match else 0,
+                "behind": int(behind_match.group(1)) if behind_match else 0,
+                "date": parts[5],
+                "subject": parts[6],
+            }
+        )
+    branches.sort(key=lambda item: (item["remote"], not item["current"], item["name"].lower()))
+    return branches
+
+
+def list_branches(user: User, repo_id: str) -> list[dict[str, Any]]:
+    repo = _require_repo(user, repo_id)
+    with _transport(user, repo["server_id"]) as tr:
+        return _list_branches_tr(tr, repo["repo_path"])
+
+
+def create_branch(user: User, repo_id: str, *, name: str, from_ref: str = "", checkout: bool = False) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    branch = _validate_branch_name(name)
+    args = ["check-ref-format", "--branch", branch]
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "branch-create") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            if _run_git(tr, repo["repo_path"], args, allow_fail=True).code != 0:
+                raise ToolboxError("INVALID_BRANCH", "分支名称不合法", status_code=400, tool_id=TOOL_ID)
+            create_args = ["branch", "--", branch]
+            if from_ref:
+                create_args.append(_validate_ref(from_ref, field="fromRef"))
+            _run_git(tr, repo["repo_path"], create_args)
+            if checkout:
+                _run_git(tr, repo["repo_path"], ["checkout", branch])
+            branches = _list_branches_tr(tr, repo["repo_path"])
+        audit["summary"] = branch
+    return {"branches": branches}
+
+
+def checkout_branch(user: User, repo_id: str, name: str) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    branch = _validate_branch_name(name)
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "checkout") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            result = _run_git(tr, repo["repo_path"], ["checkout", branch], allow_fail=True)
+            if result.code != 0:
+                raise _git_error(result)
+            status = _get_status(tr, repo["repo_path"])
+        audit["summary"] = branch
+    return {"status": status}
+
+
+def rename_branch(user: User, repo_id: str, name: str, new_name: str) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    old_branch = _validate_branch_name(name)
+    new_branch = _validate_branch_name(new_name)
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "branch-rename") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            _run_git(tr, repo["repo_path"], ["branch", "-m", old_branch, new_branch])
+            branches = _list_branches_tr(tr, repo["repo_path"])
+        audit["summary"] = f"{old_branch} -> {new_branch}"
+    return {"branches": branches}
+
+
+def delete_branch(user: User, repo_id: str, name: str, *, force: bool = False, confirmed: bool = False) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    branch = _validate_branch_name(name)
+    if force:
+        _require_confirmed(confirmed, "强制删除未合并分支")
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "branch-delete") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            _run_git(tr, repo["repo_path"], ["branch", "-D" if force else "-d", branch])
+            branches = _list_branches_tr(tr, repo["repo_path"])
+        audit["summary"] = branch
+    return {"branches": branches}
+
+
+def merge_branch(user: User, repo_id: str, *, source_ref: str, mode: str = "no-ff") -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    source = _validate_ref(source_ref, field="sourceRef")
+    if mode not in {"ff-only", "no-ff"}:
+        raise ToolboxError("INVALID_MERGE_MODE", "合并模式只能为 ff-only 或 no-ff", status_code=400, tool_id=TOOL_ID)
+    flag = "--ff-only" if mode == "ff-only" else "--no-ff"
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "merge") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            args = ["merge", flag, "-m", f"Merge branch '{source}'", "--", source]
+            result = _run_git(tr, repo["repo_path"], args, allow_fail=True)
+            operation = _operation_payload(tr, repo["repo_path"])
+            if result.code != 0 and operation["kind"] != "merge":
+                raise _git_error(result)
+        audit["summary"] = f"{source} ({mode})"
+    return {
+        "status": "conflict" if operation["conflicts"] else "ok",
+        "operation": {key: value for key, value in operation.items() if key != "status"},
+        "output": (result.out or result.err).strip()[:1000],
+    }
+
+
+def _list_tags_tr(tr: Any, repo_path: str) -> list[dict[str, Any]]:
+    result = _run_git(
+        tr,
+        repo_path,
+        ["for-each-ref", "--format=%(refname:short)%1f%(objectname:short)%1f%(creatordate:iso-strict)%1f%(contents:subject)", "refs/tags"],
+        allow_fail=True,
+    )
+    tags = []
+    if result.code == 0:
+        for line in result.out.splitlines():
+            parts = line.split("\x1f")
+            if len(parts) >= 4:
+                tags.append({"name": parts[0], "sha": parts[1], "date": parts[2], "subject": parts[3]})
+    return tags
+
+
+def list_tags(user: User, repo_id: str) -> list[dict[str, Any]]:
+    repo = _require_repo(user, repo_id)
+    with _transport(user, repo["server_id"]) as tr:
+        return _list_tags_tr(tr, repo["repo_path"])
+
+
+def create_tag(user: User, repo_id: str, *, name: str, ref: str = "", message: str = "") -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    tag = _validate_branch_name(name)
+    args = ["tag"]
+    if (message or "").strip():
+        args += ["-a", tag, "-m", message.strip()[:1000]]
+    else:
+        args.append(tag)
+    if ref:
+        args.append(_validate_ref(ref, field="ref"))
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "tag-create") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            _run_git(tr, repo["repo_path"], args)
+            tags = _list_tags_tr(tr, repo["repo_path"])
+        audit["summary"] = tag
+    return {"tags": tags}
+
+
+def delete_tag(user: User, repo_id: str, name: str) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    tag = _validate_branch_name(name)
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "tag-delete") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            _run_git(tr, repo["repo_path"], ["tag", "-d", tag])
+            tags = _list_tags_tr(tr, repo["repo_path"])
+        audit["summary"] = tag
+    return {"tags": tags}
+
+
+# ============================================================
+# Remotes / sync
+# ============================================================
+
+
+def _list_remotes(tr: Any, repo_path: str) -> list[dict[str, Any]]:
+    result = _run_git(tr, repo_path, ["remote", "-v"], allow_fail=True)
+    if result.code != 0:
+        return []
+    remotes: dict[str, dict[str, Any]] = {}
+    for line in result.out.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        name, url, direction = parts[0], parts[1], parts[2]
+        entry = remotes.setdefault(name, {"name": name, "fetchUrl": "", "pushUrl": ""})
+        if "(fetch)" in direction:
+            entry["fetchUrl"] = _mask_url(url)
+        elif "(push)" in direction:
+            entry["pushUrl"] = _mask_url(url)
+    return [remotes[name] for name in sorted(remotes)]
+
+
+def list_remotes(user: User, repo_id: str) -> list[dict[str, Any]]:
+    repo = _require_repo(user, repo_id)
+    with _transport(user, repo["server_id"]) as tr:
+        return _list_remotes(tr, repo["repo_path"])
+
+
+def add_remote(user: User, repo_id: str, *, name: str, url: str) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    remote_name = _validate_remote_name(name)
+    remote_url = _validate_remote_url(url)
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "remote-add") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            _run_git(tr, repo["repo_path"], ["remote", "add", "--", remote_name, remote_url])
+            remotes = _list_remotes(tr, repo["repo_path"])
+        audit["summary"] = f"{remote_name} -> {_mask_url(remote_url)}"
+    return {"remotes": remotes}
+
+
+def update_remote(user: User, repo_id: str, name: str, *, url: str) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    remote_name = _validate_remote_name(name)
+    remote_url = _validate_remote_url(url)
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "remote-update") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            _run_git(tr, repo["repo_path"], ["remote", "set-url", remote_name, remote_url])
+            remotes = _list_remotes(tr, repo["repo_path"])
+        audit["summary"] = f"{remote_name} -> {_mask_url(remote_url)}"
+    return {"remotes": remotes}
+
+
+def delete_remote(user: User, repo_id: str, name: str) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    remote_name = _validate_remote_name(name)
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "remote-remove") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            _run_git(tr, repo["repo_path"], ["remote", "remove", remote_name])
+            remotes = _list_remotes(tr, repo["repo_path"])
+        audit["summary"] = remote_name
+    return {"remotes": remotes}
+
+
+def _network_git(user: User, repo: dict[str, Any], args: list[str], *, operation: str) -> ExecResult:
+    with _repo_lock(user.id, repo["id"]), _audited(user, repo["id"], operation) as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            with _deploy_key_file(tr, user, repo["deploy_key_id"]) as key_path:
+                result = _run_git(
+                    tr,
+                    repo["repo_path"],
+                    args,
+                    timeout=NETWORK_TIMEOUT,
+                    key_path=key_path,
+                    allow_fail=True,
+                )
+            audit["summary"] = " ".join(args[:4])
+            if result.code != 0:
+                raise _git_error(result)
+            status = _get_status(tr, repo["repo_path"])
+            operation_state = _operation_payload(tr, repo["repo_path"], status)
+        return result
+
+
+def fetch_remote(user: User, repo_id: str, remote: str = "") -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    args = ["fetch"]
+    if remote:
+        args.append(_validate_remote_name(remote))
+    result = _network_git(user, repo, args, operation="fetch")
+    return {"output": (result.out or result.err).strip()[:1000]}
+
+
+def pull_remote(user: User, repo_id: str, *, strategy: str = "merge", remote: str = "", branch: str = "") -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    if strategy not in {"ff-only", "merge", "rebase"}:
+        raise ToolboxError("INVALID_PULL_STRATEGY", "拉取策略不合法", status_code=400, tool_id=TOOL_ID)
+    args = ["pull"]
+    if strategy == "ff-only":
+        args.append("--ff-only")
+    elif strategy == "rebase":
+        args.append("--rebase")
+    else:
+        args.append("--no-rebase")
+    if remote:
+        args.append(_validate_remote_name(remote))
+    if branch:
+        args.append(_validate_branch_name(branch))
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "pull") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            with _deploy_key_file(tr, user, repo["deploy_key_id"]) as key_path:
+                result = _run_git(
+                    tr,
+                    repo["repo_path"],
+                    args,
+                    timeout=NETWORK_TIMEOUT,
+                    key_path=key_path,
+                    allow_fail=True,
+                )
+            operation = _operation_payload(tr, repo["repo_path"])
+            if result.code != 0 and operation["kind"] == "none":
+                raise _git_error(result)
+            audit["summary"] = " ".join(args[:4])
+        status_value = "conflict" if operation["conflicts"] else "ok"
+    return {
+        "status": status_value,
+        "operation": {key: value for key, value in operation.items() if key != "status"},
+        "output": (result.out or result.err).strip()[:1000],
+    }
+
+
+def push_remote(
+    user: User,
+    repo_id: str,
+    *,
+    remote: str = "",
+    branch: str = "",
+    set_upstream: bool = False,
+    force_with_lease: bool = False,
+    confirmed: bool = False,
+) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    if set_upstream and (not remote or not branch):
+        raise ToolboxError("INVALID_INPUT", "设置上游分支需要指定远端和分支", status_code=400, tool_id=TOOL_ID)
+    if force_with_lease:
+        _require_confirmed(confirmed, "强制推送（--force-with-lease）")
+    args = ["push"]
+    if force_with_lease:
+        args.append("--force-with-lease")
+    if set_upstream:
+        args.append("-u")
+    if remote:
+        args.append(_validate_remote_name(remote))
+    if branch:
+        args.append(_validate_branch_name(branch))
+    result = _network_git(user, repo, args, operation="push")
+    return {"output": (result.out or result.err).strip()[:1000]}
+
+
+# ============================================================
+# Cherry-pick / interactive rebase / conflict resolution
+# ============================================================
+
+
+def cherry_pick(user: User, repo_id: str, *, commits: list[str]) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    normalized: list[str] = []
+    for item in commits:
+        value = (item or "").strip()
+        if not _SHA_RE.fullmatch(value):
+            raise ToolboxError("INVALID_REF", "Cherry-pick 提交哈希不合法", status_code=400, tool_id=TOOL_ID)
+        normalized.append(value)
+    if not normalized:
+        raise ToolboxError("INVALID_INPUT", "请选择要 cherry-pick 的提交", status_code=400, tool_id=TOOL_ID)
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "cherry-pick") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            result = _run_git(tr, repo["repo_path"], ["cherry-pick", *normalized], allow_fail=True)
+            operation = _operation_payload(tr, repo["repo_path"])
+            if result.code != 0 and operation["kind"] != "cherry-pick":
+                raise _git_error(result)
+            audit["summary"] = ", ".join(normalized[:10])
+        status_value = "conflict" if operation["conflicts"] or operation["kind"] == "cherry-pick" else "ok"
+    return {"status": status_value, "operation": {key: value for key, value in operation.items() if key != "status"}}
+
+
+def get_rebase_plan(user: User, repo_id: str, *, base_ref: str, head_ref: str = "HEAD") -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    base = _validate_ref(base_ref, field="baseRef")
+    head = _validate_ref(head_ref or "HEAD", field="headRef")
+    with _transport(user, repo["server_id"]) as tr:
+        base_sha = _run_git(tr, repo["repo_path"], ["rev-parse", "--verify", f"{base}^{{commit}}"], allow_fail=True)
+        head_sha = _run_git(tr, repo["repo_path"], ["rev-parse", "--verify", f"{head}^{{commit}}"], allow_fail=True)
+        if base_sha.code != 0 or head_sha.code != 0:
+            raise ToolboxError("INVALID_REF", "基准或目标引用不存在", status_code=400, tool_id=TOOL_ID)
+        anc = _run_git(tr, repo["repo_path"], ["merge-base", "--is-ancestor", base_sha.out.strip(), head_sha.out.strip()], allow_fail=True)
+        if anc.code != 0:
+            raise ToolboxError("INVALID_REBASE_RANGE", "基准提交不是目标分支的祖先", status_code=400, tool_id=TOOL_ID)
+        result = _run_git(
+            tr,
+            repo["repo_path"],
+            ["log", "--reverse", "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1e", f"{base_sha.out.strip()}..{head_sha.out.strip()}"],
+        )
+    commits = []
+    for record in result.out.split("\x1e"):
+        record = record.strip("\n")
+        if not record:
+            continue
+        parts = record.split("\x1f")
+        if len(parts) >= 5:
+            commits.append(
+                {
+                    "sha": parts[0],
+                    "shortSha": parts[1],
+                    "author": parts[2],
+                    "date": parts[3],
+                    "subject": parts[4],
+                }
+            )
+    if not commits:
+        raise ToolboxError("EMPTY_REBASE_RANGE", "该范围内没有可 rebase 的提交", status_code=400, tool_id=TOOL_ID)
+    if len(commits) > MAX_REBASE_COMMITS:
+        raise ToolboxError("REBASE_RANGE_TOO_LARGE", f"一次最多交互式 rebase {MAX_REBASE_COMMITS} 个提交", status_code=400, tool_id=TOOL_ID)
+    return {"baseRef": base, "headRef": head, "baseSha": base_sha.out.strip(), "headSha": head_sha.out.strip(), "commits": commits}
+
+
+def get_rebase_plan_state(user: User, repo_id: str) -> dict[str, Any] | None:
+    init_database(user.id)
+    with user_tool_connection_context(user.id, TOOL_ID) as conn:
+        row = conn.execute("SELECT * FROM git_rebase_plans WHERE repo_id=? AND status='active'", (repo_id,)).fetchone()
+    if row is None:
+        return None
+    import json
+
+    try:
+        todo = json.loads(row["todo_json"])
+    except Exception:
+        todo = []
+    return {
+        "repoId": row["repo_id"],
+        "baseRef": row["base_ref"],
+        "headRef": row["head_ref"],
+        "originalHead": row["original_head"],
+        "todo": todo,
+        "status": row["status"],
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
+    }
+
+
+def _save_rebase_plan(user: User, repo: dict[str, Any], *, base_ref: str, head_ref: str, original_head: str, todo: list[dict[str, Any]]) -> None:
+    import json
+
+    now = _now()
+    with user_tool_connection_context(user.id, TOOL_ID) as conn:
+        conn.execute(
+            """INSERT INTO git_rebase_plans(repo_id, base_ref, head_ref, original_head, todo_json, status, created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?)
+               ON CONFLICT(repo_id) DO UPDATE SET
+                 base_ref=excluded.base_ref, head_ref=excluded.head_ref, original_head=excluded.original_head,
+                 todo_json=excluded.todo_json, status='active', updated_at=excluded.updated_at""",
+            (repo["id"], base_ref, head_ref, original_head, json.dumps(todo, ensure_ascii=False), "active", now, now),
+        )
+
+
+def _clear_rebase_plan(user_id: str, repo_id: str) -> None:
+    with user_tool_connection_context(user_id, TOOL_ID) as conn:
+        conn.execute("DELETE FROM git_rebase_plans WHERE repo_id=?", (repo_id,))
+
+
+def start_interactive_rebase(
+    user: User,
+    repo_id: str,
+    *,
+    base_ref: str,
+    head_ref: str = "HEAD",
+    todo: list[dict[str, Any]],
+) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    base = _validate_ref(base_ref, field="baseRef")
+    head = _validate_ref(head_ref or "HEAD", field="headRef")
+    plan = get_rebase_plan(user, repo_id, base_ref=base, head_ref=head)
+    valid_shas = {item["sha"]: item for item in plan["commits"]}
+    if not todo:
+        raise ToolboxError("INVALID_REBASE_PLAN", "Rebase 计划不能为空", status_code=400, tool_id=TOOL_ID)
+    normalized_todo: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in todo:
+        sha = str(item.get("sha") or "").strip()
+        action = str(item.get("action") or "pick").strip()
+        if sha not in valid_shas or sha in seen:
+            raise ToolboxError("INVALID_REBASE_PLAN", "Rebase 计划包含无效或重复的提交", status_code=400, tool_id=TOOL_ID)
+        if action not in {"pick", "reword", "edit", "squash", "fixup", "drop"}:
+            raise ToolboxError("INVALID_REBASE_PLAN", f"不支持的 Rebase 动作：{action}", status_code=400, tool_id=TOOL_ID)
+        message = str(item.get("message") or "")
+        if action == "reword" and not message.strip():
+            raise ToolboxError("INVALID_REBASE_PLAN", "reword 需要填写新的提交信息", status_code=400, tool_id=TOOL_ID)
+        if len(message) > 5000:
+            raise ToolboxError("INVALID_REBASE_PLAN", "提交信息过长", status_code=400, tool_id=TOOL_ID)
+        seen.add(sha)
+        normalized_todo.append({"sha": sha, "action": action, "message": message})
+    if seen != set(valid_shas):
+        raise ToolboxError("INVALID_REBASE_PLAN", "Rebase 计划必须包含范围内的全部提交", status_code=400, tool_id=TOOL_ID)
+    if all(item["action"] == "drop" for item in normalized_todo):
+        raise ToolboxError("INVALID_REBASE_PLAN", "不能丢弃全部提交", status_code=400, tool_id=TOOL_ID)
+    if normalized_todo[0]["action"] in {"squash", "fixup"}:
+        raise ToolboxError("INVALID_REBASE_PLAN", "第一个提交不能是 squash 或 fixup", status_code=400, tool_id=TOOL_ID)
+
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "rebase") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            operation_before = _operation_kind(tr, repo["repo_path"])
+            if operation_before != "none":
+                raise ToolboxError("OPERATION_IN_PROGRESS", f"当前存在未完成的 {operation_before} 操作", status_code=409, tool_id=TOOL_ID)
+            current_head = _run_git(tr, repo["repo_path"], ["rev-parse", "HEAD"], allow_fail=True)
+            if current_head.code != 0 or current_head.out.strip() != plan["headSha"]:
+                raise ToolboxError("HEAD_MISMATCH", "请先切换到要 rebase 的目标分支", status_code=400, tool_id=TOOL_ID)
+            temp_dir = f"/tmp/{TEMP_PREFIX}{uuid.uuid4().hex}"
+            mkdir = _run_shell(tr, f"mkdir -p -- {_q(temp_dir)}")
+            if mkdir.code != 0:
+                raise ToolboxError("REBASE_FAILED", "无法创建临时目录", status_code=502, tool_id=TOOL_ID)
+            todo_path = posixpath.join(temp_dir, "todo")
+            lines: list[str] = []
+            message_files: list[str] = []
+            for index, item in enumerate(normalized_todo):
+                action = item["action"]
+                sha = item["sha"]
+                if action == "drop":
+                    lines.append(f"drop {sha}")
+                    continue
+                if action == "reword":
+                    lines.append(f"pick {sha}")
+                    message_path = posixpath.join(temp_dir, f"msg-{index}")
+                    _write_remote_file(tr, message_path, item["message"].rstrip("\n") + "\n", mode=0o600)
+                    message_files.append(message_path)
+                    lines.append(f"exec git -C {_q(repo['repo_path'])} commit --amend -F {_q(message_path)}")
+                    continue
+                if action == "squash":
+                    lines.append(f"squash {sha}")
+                    if item["message"].strip():
+                        message_path = posixpath.join(temp_dir, f"msg-{index}")
+                        _write_remote_file(tr, message_path, item["message"].rstrip("\n") + "\n", mode=0o600)
+                        message_files.append(message_path)
+                        lines.append(f"exec git -C {_q(repo['repo_path'])} commit --amend -F {_q(message_path)}")
+                    continue
+                lines.append(f"{action} {sha}")
+            _write_remote_file(tr, todo_path, "\n".join(lines) + "\n", mode=0o600)
+            env = {
+                "GIT_SEQUENCE_EDITOR": f"cp {_q(todo_path)}",
+                "GIT_EDITOR": "true",
+            }
+            result = _run_git(
+                tr,
+                repo["repo_path"],
+                ["rebase", "-i", base],
+                timeout=NETWORK_TIMEOUT,
+                env=env,
+                allow_fail=True,
+            )
+            _run_shell(tr, f"rm -rf -- {_q(temp_dir)}")
+            operation = _operation_payload(tr, repo["repo_path"])
+            if operation["kind"] == "rebase":
+                _save_rebase_plan(
+                    user,
+                    repo,
+                    base_ref=base,
+                    head_ref=head,
+                    original_head=plan["headSha"],
+                    todo=normalized_todo,
+                )
+                status_value = "paused"
+            elif result.code != 0:
+                _clear_rebase_plan(user.id, repo_id)
+                raise _git_error(result)
+            else:
+                _clear_rebase_plan(user.id, repo_id)
+                status_value = "ok"
+            audit["summary"] = f"{base}..{head} ({len(normalized_todo)} commits)"
+    return {
+        "status": status_value,
+        "operation": {key: value for key, value in operation.items() if key != "status"},
+        "rebasePlan": get_rebase_plan_state(user, repo_id),
+        "output": (result.out or result.err).strip()[:1000],
+    }
+
+
+def get_operation_state(user: User, repo_id: str) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    with _transport(user, repo["server_id"]) as tr:
+        operation = _operation_payload(tr, repo["repo_path"])
+    return {**{key: value for key, value in operation.items() if key != "status"}, "rebasePlan": get_rebase_plan_state(user, repo_id)}
+
+
+def continue_operation(user: User, repo_id: str, action: str) -> dict[str, Any]:
+    if action not in {"continue", "skip", "abort"}:
+        raise ToolboxError("INVALID_ACTION", "不支持的操作", status_code=400, tool_id=TOOL_ID)
+    repo = _require_repo(user, repo_id)
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, f"operation-{action}") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            kind = _operation_kind(tr, repo["repo_path"])
+            if kind == "none":
+                raise ToolboxError("NO_OPERATION", "当前没有进行中的 Git 操作", status_code=400, tool_id=TOOL_ID)
+            if action == "continue":
+                pre_status = _get_status(tr, repo["repo_path"])
+                if any(item["conflicted"] for item in pre_status["files"]):
+                    raise ToolboxError("GIT_CONFLICT", "仍有未解决的冲突文件，请全部标记为已解决后再继续", status_code=400, tool_id=TOOL_ID)
+            if kind == "rebase":
+                args = ["rebase", f"--{action}"]
+                env = {"GIT_EDITOR": "true", "GIT_SEQUENCE_EDITOR": "true"}
+            elif kind == "merge":
+                if action == "continue":
+                    args = ["merge", "--continue"]
+                elif action == "skip":
+                    args = ["merge", "--abort"]
+                else:
+                    args = ["merge", "--abort"]
+                env = {"GIT_EDITOR": "true"}
+            else:
+                args = [kind, f"--{action}"]
+                env = {"GIT_EDITOR": "true"}
+            result = _run_git(tr, repo["repo_path"], args, timeout=NETWORK_TIMEOUT, env=env, allow_fail=True)
+            operation = _operation_payload(tr, repo["repo_path"])
+            if action == "abort" or kind == "merge" and action == "skip":
+                if result.code != 0 and operation["kind"] == kind:
+                    raise _git_error(result)
+                if operation["kind"] == "none":
+                    _clear_rebase_plan(user.id, repo_id)
+            elif operation["kind"] == kind:
+                if result.code != 0:
+                    # Still paused due to conflicts or edit stop; surface message
+                    # as conflict state unless the failure is fatal.
+                    if operation["conflicts"]:
+                        pass
+                    else:
+                        raise _git_error(result)
+            else:
+                if result.code != 0:
+                    raise _git_error(result)
+                _clear_rebase_plan(user.id, repo_id)
+            audit["summary"] = f"{kind} {action}"
+            status = operation["status"]
+            payload = {
+                "status": "paused" if operation["kind"] != "none" else "done",
+                "operation": {key: value for key, value in operation.items() if key != "status"},
+                "rebasePlan": get_rebase_plan_state(user, repo_id),
+                "output": (result.out or result.err).strip()[:1000],
+            }
+    return payload
+
+
+def get_conflict_file(user: User, repo_id: str, path: str) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    rel_path = _safe_rel_path(path)
+    with _transport(user, repo["server_id"]) as tr:
+        status = _get_status(tr, repo["repo_path"])
+        conflicted = any(item["path"] == rel_path and item["conflicted"] for item in status["files"])
+        if not conflicted:
+            raise ToolboxError("NOT_CONFLICTED", "该文件当前不是冲突文件", status_code=400, tool_id=TOOL_ID)
+        data = _read_remote_file(tr, _remote_path(repo["repo_path"], rel_path))
+        content = data.decode("utf-8", errors="replace")
+        binary = b"\x00" in data[:8192]
+    return {"path": rel_path, "content": "" if binary else content, "binary": binary}
+
+
+def resolve_conflict(user: User, repo_id: str, path: str, *, strategy: str, content: str = "") -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    rel_path = _safe_rel_path(path)
+    if strategy not in {"ours", "theirs", "both", "manual"}:
+        raise ToolboxError("INVALID_STRATEGY", "冲突解决策略不合法", status_code=400, tool_id=TOOL_ID)
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "resolve-conflict") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            status = _get_status(tr, repo["repo_path"])
+            if not any(item["path"] == rel_path and item["conflicted"] for item in status["files"]):
+                raise ToolboxError("NOT_CONFLICTED", "该文件当前不是冲突文件", status_code=400, tool_id=TOOL_ID)
+            if strategy in {"ours", "theirs"}:
+                _run_git(tr, repo["repo_path"], ["checkout", f"--{strategy}", "--", rel_path])
+                _run_git(tr, repo["repo_path"], ["add", "--", rel_path])
+            elif strategy == "both":
+                ours = _run_git(tr, repo["repo_path"], ["show", f":2:{rel_path}"], allow_fail=True)
+                theirs = _run_git(tr, repo["repo_path"], ["show", f":3:{rel_path}"], allow_fail=True)
+                if ours.code != 0 or theirs.code != 0:
+                    raise ToolboxError("BOTH_UNSUPPORTED", "无法读取双方内容，请使用手动编辑解决冲突", status_code=400, tool_id=TOOL_ID)
+                combined = ours.out
+                if combined and not combined.endswith("\n"):
+                    combined += "\n"
+                combined += theirs.out
+                _write_remote_file(tr, _remote_path(repo["repo_path"], rel_path), combined)
+                _run_git(tr, repo["repo_path"], ["add", "--", rel_path])
+            else:
+                if "\x00" in content:
+                    raise ToolboxError("INVALID_FILE_CONTENT", "手动解决内容不能包含二进制数据", status_code=400, tool_id=TOOL_ID)
+                if len(content.encode("utf-8")) > MAX_FILE_SIZE:
+                    raise ToolboxError("FILE_TOO_LARGE", "内容超过大小限制", status_code=400, tool_id=TOOL_ID)
+                if "<<<<<<<" in content and ">>>>>>>" in content and "=======" in content:
+                    raise ToolboxError("UNRESOLVED_CONFLICT_MARKERS", "内容中仍包含冲突标记，请清理后再保存", status_code=400, tool_id=TOOL_ID)
+                _write_remote_file(tr, _remote_path(repo["repo_path"], rel_path), content)
+                _run_git(tr, repo["repo_path"], ["add", "--", rel_path])
+            operation = _operation_payload(tr, repo["repo_path"])
+            audit["summary"] = f"{rel_path} ({strategy})"
+    return {
+        "operation": {key: value for key, value in operation.items() if key != "status"},
+        "status": operation["status"],
+        "rebasePlan": get_rebase_plan_state(user, repo_id),
+    }
+
+
+# ============================================================
+# Logs & preferences
+# ============================================================
+
+
+def list_logs(user: User, repo_id: str, *, page: int = 1, page_size: int = 30) -> dict[str, Any]:
+    _require_repo(user, repo_id)
+    page = max(1, int(page))
+    page_size = max(1, min(100, int(page_size)))
+    with user_tool_connection_context(user.id, TOOL_ID) as conn:
+        rows = conn.execute(
+            "SELECT * FROM git_operation_logs WHERE repo_id=? ORDER BY started_at DESC LIMIT ? OFFSET ?",
+            (repo_id, page_size + 1, (page - 1) * page_size),
+        ).fetchall()
+    items = [
+        {
+            "id": row["id"],
+            "repoId": row["repo_id"],
+            "operation": row["operation"],
+            "status": row["status"],
+            "summary": row["summary"],
+            "startedAt": row["started_at"],
+            "finishedAt": row["finished_at"],
+        }
+        for row in rows[:page_size]
+    ]
+    return {"items": items, "page": page, "pageSize": page_size, "hasMore": len(rows) > page_size}
+
+
+def get_preferences(user: User) -> dict[str, str]:
+    init_database(user.id)
+    with user_tool_connection_context(user.id, TOOL_ID) as conn:
+        rows = conn.execute("SELECT key, value FROM git_ui_prefs").fetchall()
+    return {row["key"]: row["value"] for row in rows}
+
+
+def save_preferences(user: User, values: dict[str, str]) -> dict[str, str]:
+    init_database(user.id)
+    now = _now()
+    with user_tool_connection_context(user.id, TOOL_ID) as conn:
+        for key, value in values.items():
+            clean_key = str(key)[:80]
+            if not clean_key:
+                continue
+            conn.execute(
+                "INSERT INTO git_ui_prefs(key, value, updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (clean_key, str(value)[:500], now),
+            )
+        rows = conn.execute("SELECT key, value FROM git_ui_prefs").fetchall()
+    return {row["key"]: row["value"] for row in rows}

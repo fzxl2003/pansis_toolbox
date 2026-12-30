@@ -5,6 +5,7 @@ export const generatedToolViews = {
   "docker_manager": lazy(() => import("../../../tools/docker_manager/frontend/index")),
   "experiment_monitor": lazy(() => import("../../../tools/experiment_monitor/frontend/index")),
   "git_blog": lazy(() => import("../../../tools/git_blog/frontend/index")),
+  "git_tool": lazy(() => import("../../../tools/git_tool/frontend/index")),
   "server_monitor": lazy(() => import("../../../tools/server_monitor/frontend/index")),
   "service_navigator": lazy(() => import("../../../tools/service_navigator/frontend/index")),
   "ssh_workspace": lazy(() => import("../../../tools/ssh_workspace/frontend/index")),

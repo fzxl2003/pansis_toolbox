@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowDown, ArrowUp, CheckCircle2, Loader2, Plus, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, CheckCircle2, CloudDownload, Loader2, Pencil, Plus, Trash2 } from 'lucide-react';
 
 import { apiDelete, apiGet, apiPost, apiPut } from '../../../frontend/src/api/client';
 import type { GithubKey } from '../../../frontend/src/api/settings';
@@ -10,6 +10,7 @@ import type {
   OperationState,
   RebasePlan,
   RebasePlanState,
+  Remote,
   Repo,
   Server,
   StashItem,
@@ -179,12 +180,14 @@ export function SettingsModal({
   keys,
   onClose,
   onSaved,
+  onRemotesChanged,
   notify,
 }: {
   repo: Repo;
   keys: GithubKey[];
   onClose: () => void;
   onSaved: (repo: Repo) => void;
+  onRemotesChanged?: () => void;
   notify: (text: string, error?: boolean) => void;
 }) {
   const [name, setName] = useState(repo.name);
@@ -194,6 +197,40 @@ export function SettingsModal({
   const [keyPickerOpen, setKeyPickerOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  const [remotes, setRemotes] = useState<Remote[]>([]);
+  const [remotesLoading, setRemotesLoading] = useState(true);
+  const [remoteError, setRemoteError] = useState('');
+  const [newRemoteName, setNewRemoteName] = useState('');
+  const [newRemoteUrl, setNewRemoteUrl] = useState('');
+  const [editRemoteName, setEditRemoteName] = useState('');
+  const [editRemoteUrl, setEditRemoteUrl] = useState('');
+  const [deleteRemoteTarget, setDeleteRemoteTarget] = useState<string | null>(null);
+  const [remoteBusy, setRemoteBusy] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setRemotesLoading(true);
+    setRemoteError('');
+    apiGet<{ remotes: Remote[] }>(`${API}/repositories/${repo.id}/remotes`)
+      .then((result) => {
+        if (!cancelled) setRemotes(result.remotes);
+      })
+      .catch((exc) => {
+        if (!cancelled) setRemoteError(errorMessage(exc));
+      })
+      .finally(() => {
+        if (!cancelled) setRemotesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [repo.id]);
+
+  function applyRemotes(next: Remote[]) {
+    setRemotes(next);
+    onRemotesChanged?.();
+  }
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
@@ -213,6 +250,59 @@ export function SettingsModal({
       setError(errorMessage(exc));
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function addRemote(event: React.FormEvent) {
+    event.preventDefault();
+    if (!newRemoteName.trim() || !newRemoteUrl.trim()) return;
+    setRemoteBusy(true);
+    try {
+      const result = await apiPost<{ remotes: Remote[] }>(`${API}/repositories/${repo.id}/remotes`, {
+        name: newRemoteName.trim(),
+        url: newRemoteUrl.trim(),
+      });
+      applyRemotes(result.remotes);
+      setNewRemoteName('');
+      setNewRemoteUrl('');
+      notify('已添加远端。');
+    } catch (exc) {
+      notify(errorMessage(exc), true);
+    } finally {
+      setRemoteBusy(false);
+    }
+  }
+
+  async function saveRemoteEdit(event: React.FormEvent) {
+    event.preventDefault();
+    if (!editRemoteName || !editRemoteUrl.trim()) return;
+    setRemoteBusy(true);
+    try {
+      const result = await apiPut<{ remotes: Remote[] }>(`${API}/repositories/${repo.id}/remotes/${encodeURIComponent(editRemoteName)}`, {
+        url: editRemoteUrl.trim(),
+      });
+      applyRemotes(result.remotes);
+      setEditRemoteName('');
+      setEditRemoteUrl('');
+      notify('已更新远端地址。');
+    } catch (exc) {
+      notify(errorMessage(exc), true);
+    } finally {
+      setRemoteBusy(false);
+    }
+  }
+
+  async function deleteRemote(remoteName: string) {
+    setRemoteBusy(true);
+    try {
+      const result = await apiDelete<{ remotes: Remote[] }>(`${API}/repositories/${repo.id}/remotes/${encodeURIComponent(remoteName)}`);
+      applyRemotes(result.remotes);
+      setDeleteRemoteTarget(null);
+      notify(`已移除远端「${remoteName}」。`);
+    } catch (exc) {
+      notify(errorMessage(exc), true);
+    } finally {
+      setRemoteBusy(false);
     }
   }
 
@@ -266,6 +356,102 @@ export function SettingsModal({
           />
         )}
       </form>
+
+      <section className="gt-settings-remotes">
+        <header className="gt-settings-remotes-head">
+          <div>
+            <h4>远端仓库</h4>
+            <p>管理该仓库配置的远端。远程认证优先使用关联的 Deploy Key，未关联时使用服务器自带密钥。</p>
+          </div>
+        </header>
+        {remoteError && <div className="gt-alert error" role="alert">{remoteError}</div>}
+        {remotesLoading ? (
+          <Spinner label="正在加载远端…" />
+        ) : remotes.length === 0 ? (
+          <div className="gt-ref-empty">还没有远端，在下方添加一个 SSH 远端地址。</div>
+        ) : (
+          <div className="gt-remote-manager-list">
+            {remotes.map((remote) => (
+              <div className="gt-remote-manager-item" key={remote.name}>
+                {editRemoteName === remote.name ? (
+                  <form className="gt-remote-edit-form" onSubmit={saveRemoteEdit}>
+                    <strong>{remote.name}</strong>
+                    <input
+                      className="gt-input"
+                      value={editRemoteUrl}
+                      aria-label={`${remote.name} 的新地址`}
+                      onChange={(event) => setEditRemoteUrl(event.target.value)}
+                    />
+                    <div className="gt-row-actions">
+                      <button className="gt-btn gt-btn-primary gt-btn-sm" type="submit" disabled={remoteBusy || !editRemoteUrl.trim()}>保存</button>
+                      <button className="gt-btn gt-btn-ghost gt-btn-sm" type="button" onClick={() => { setEditRemoteName(''); setEditRemoteUrl(''); }}>取消</button>
+                    </div>
+                  </form>
+                ) : (
+                  <>
+                    <div className="gt-remote-copy">
+                      <strong>{remote.name}</strong>
+                      <code title={remote.fetchUrl}>{remote.fetchUrl}</code>
+                      {remote.pushUrl && remote.pushUrl !== remote.fetchUrl && <code title={remote.pushUrl}>push: {remote.pushUrl}</code>}
+                    </div>
+                    <div className="gt-row-actions">
+                      <button
+                        className="gt-icon-btn"
+                        type="button"
+                        aria-label={`编辑远端 ${remote.name}`}
+                        title="编辑地址"
+                        disabled={remoteBusy}
+                        onClick={() => { setEditRemoteName(remote.name); setEditRemoteUrl(remote.fetchUrl); }}
+                      >
+                        <Pencil size={14} />
+                      </button>
+                      <button
+                        className="gt-icon-btn gt-danger"
+                        type="button"
+                        aria-label={`移除远端 ${remote.name}`}
+                        title="移除远端"
+                        disabled={remoteBusy}
+                        onClick={() => setDeleteRemoteTarget(remote.name)}
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+        <form className="gt-remote-add-form" onSubmit={addRemote}>
+          <div className="gt-form-grid">
+            <label className="gt-field">
+              <span>远端名称</span>
+              <input className="gt-input" value={newRemoteName} placeholder="origin" onChange={(event) => setNewRemoteName(event.target.value)} />
+            </label>
+            <label className="gt-field">
+              <span>SSH 地址</span>
+              <input className="gt-input" value={newRemoteUrl} placeholder="git@github.com:owner/repo.git" onChange={(event) => setNewRemoteUrl(event.target.value)} />
+            </label>
+            <div className="gt-full-col gt-form-actions-right">
+              <button className="gt-btn gt-btn-secondary" type="submit" disabled={remoteBusy || !newRemoteName.trim() || !newRemoteUrl.trim()}>
+                {remoteBusy ? <Loader2 size={14} className="gt-spin" /> : <Plus size={14} />}添加远端
+              </button>
+            </div>
+          </div>
+        </form>
+        {deleteRemoteTarget && (
+          <ConfirmModal
+            nested
+            title="移除远端"
+            description="将从服务器仓库配置中移除该远端，不会删除远端服务器上的仓库。"
+            target={deleteRemoteTarget}
+            confirmLabel="移除远端"
+            busy={remoteBusy}
+            onClose={() => setDeleteRemoteTarget(null)}
+            onConfirm={() => void deleteRemote(deleteRemoteTarget)}
+          />
+        )}
+      </section>
     </Modal>
   );
 }

@@ -83,6 +83,10 @@ class BranchPayload(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     fromRef: str = Field(default="", max_length=200)
     checkout: bool = False
+    trackingRef: str = Field(default="", max_length=300)
+    createRemoteBranch: bool = False
+    remote: str = Field(default="", max_length=64)
+    remoteBranch: str = Field(default="", max_length=200)
 
 
 class RenameBranchPayload(BaseModel):
@@ -137,6 +141,7 @@ class UpdateRemotePayload(BaseModel):
 
 class FetchPayload(BaseModel):
     remote: str = Field(default="", max_length=64)
+    branch: str = Field(default="", max_length=200)
 
 
 class PullPayload(BaseModel):
@@ -321,6 +326,7 @@ def list_commits(
     request: Request,
     repo_id: str,
     ref: str = Query(default=""),
+    refs: list[str] = Query(default=[]),
     page: int = Query(default=1, ge=1),
     pageSize: int = Query(default=30, ge=1, le=100),
     author: str = Query(default=""),
@@ -334,6 +340,7 @@ def list_commits(
         user,
         repo_id,
         ref=ref,
+        refs=refs,
         page=page,
         page_size=pageSize,
         author=author,
@@ -422,6 +429,10 @@ def create_branch(request: Request, repo_id: str, payload: BranchPayload) -> dic
         name=payload.name,
         from_ref=payload.fromRef,
         checkout=payload.checkout,
+        tracking_ref=payload.trackingRef,
+        create_remote_branch=payload.createRemoteBranch,
+        remote=payload.remote,
+        remote_branch=payload.remoteBranch,
     )
 
 
@@ -573,7 +584,7 @@ def delete_remote(request: Request, repo_id: str, name: str) -> dict[str, Any]:
 def fetch_remote(request: Request, repo_id: str, payload: FetchPayload | None = None) -> dict[str, Any]:
     user = require_user(request)
     payload = payload or FetchPayload()
-    return service.fetch_remote(user, repo_id, remote=payload.remote)
+    return service.fetch_remote(user, repo_id, remote=payload.remote, branch=payload.branch)
 
 
 @router.post("/repositories/{repo_id}/pull")

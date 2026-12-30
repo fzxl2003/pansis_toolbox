@@ -67,6 +67,7 @@ export function ConfirmModal({
   onConfirm,
   onClose,
   danger = true,
+  nested = false,
   children,
 }: {
   title: string;
@@ -77,6 +78,7 @@ export function ConfirmModal({
   onConfirm: () => void;
   onClose: () => void;
   danger?: boolean;
+  nested?: boolean;
   children?: ReactNode;
 }) {
   return (
@@ -84,6 +86,7 @@ export function ConfirmModal({
       title={title}
       eyebrow="DANGER ZONE"
       size="compact"
+      nested={nested}
       onClose={onClose}
       footer={
         <>

@@ -1,5 +1,6 @@
 export type SyncStrategy = 'merge' | 'rebase' | 'ff-only';
-export type TabKey = 'changes' | 'history' | 'branches' | 'files' | 'remotes' | 'logs';
+export type TabKey = 'changes' | 'branches' | 'files';
+export type BranchSectionKey = 'history' | 'refs' | 'remotes';
 
 export type Repo = {
   id: string;

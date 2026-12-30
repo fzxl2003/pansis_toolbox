@@ -1167,6 +1167,7 @@ def list_commits(
     repo_id: str,
     *,
     ref: str = "",
+    refs: list[str] | None = None,
     page: int = 1,
     page_size: int = 30,
     author: str = "",
@@ -1178,10 +1179,20 @@ def list_commits(
     repo = _require_repo(user, repo_id)
     page = max(1, int(page))
     page_size = max(1, min(100, int(page_size)))
-    checked_ref = _validate_ref(ref or "HEAD", field="ref")
+    selected_refs: list[str] = []
+    for item in refs or []:
+        value = (item or "").strip()
+        if not value:
+            continue
+        checked = _validate_ref(value, field="refs")
+        if checked not in selected_refs:
+            selected_refs.append(checked)
+    if not selected_refs:
+        selected_refs = [_validate_ref(ref or "HEAD", field="ref")]
     rel_path = _safe_rel_path(path, allow_empty=True) if path else ""
     args = [
         "log",
+        "--topo-order",
         f"--skip={(page - 1) * page_size}",
         f"--max-count={page_size + 1}",
         "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%D%x1f%s%x1e",
@@ -1194,7 +1205,7 @@ def list_commits(
         args += ["--until", until[:64]]
     if query:
         args += ["--grep", query[:200]]
-    args.append(checked_ref)
+    args.extend(selected_refs)
     if rel_path:
         args += ["--", rel_path]
     with _transport(user, repo["server_id"]) as tr:
@@ -1424,23 +1435,84 @@ def list_branches(user: User, repo_id: str) -> list[dict[str, Any]]:
         return _list_branches_tr(tr, repo["repo_path"])
 
 
-def create_branch(user: User, repo_id: str, *, name: str, from_ref: str = "", checkout: bool = False) -> dict[str, Any]:
+def create_branch(
+    user: User,
+    repo_id: str,
+    *,
+    name: str,
+    from_ref: str = "",
+    checkout: bool = False,
+    tracking_ref: str = "",
+    create_remote_branch: bool = False,
+    remote: str = "",
+    remote_branch: str = "",
+) -> dict[str, Any]:
     repo = _require_repo(user, repo_id)
     branch = _validate_branch_name(name)
+    if tracking_ref and create_remote_branch:
+        raise ToolboxError(
+            "INVALID_INPUT",
+            "不能同时指定已有跟踪分支和创建新的跟踪分支",
+            status_code=400,
+            tool_id=TOOL_ID,
+        )
+    tracking = _validate_ref(tracking_ref, field="trackingRef") if tracking_ref else ""
+    base_ref = _validate_ref(from_ref, field="fromRef") if from_ref else tracking
+    remote_name = ""
+    remote_branch_name = ""
+    if create_remote_branch:
+        remote_name = _validate_remote_name(remote or "origin")
+        remote_branch_name = _validate_branch_name(remote_branch) if remote_branch else branch
     args = ["check-ref-format", "--branch", branch]
+    remote_push_error: str | None = None
+    remote_pushed = False
     with _repo_lock(user.id, repo_id), _audited(user, repo_id, "branch-create") as audit:
         with _transport(user, repo["server_id"]) as tr:
+            if create_remote_branch:
+                existing_remotes = {item["name"] for item in _list_remotes(tr, repo["repo_path"])}
+                if remote_name not in existing_remotes:
+                    raise ToolboxError("REMOTE_NOT_FOUND", f"远端「{remote_name}」不存在", status_code=404, tool_id=TOOL_ID)
             if _run_git(tr, repo["repo_path"], args, allow_fail=True).code != 0:
                 raise ToolboxError("INVALID_BRANCH", "分支名称不合法", status_code=400, tool_id=TOOL_ID)
             create_args = ["branch", "--", branch]
-            if from_ref:
-                create_args.append(_validate_ref(from_ref, field="fromRef"))
+            if base_ref:
+                create_args.append(base_ref)
             _run_git(tr, repo["repo_path"], create_args)
+            if tracking:
+                _run_git(tr, repo["repo_path"], ["branch", f"--set-upstream-to={tracking}", branch])
             if checkout:
                 _run_git(tr, repo["repo_path"], ["checkout", branch])
+            if create_remote_branch:
+                push_refspec = branch if remote_branch_name == branch else f"{branch}:{remote_branch_name}"
+                with _deploy_key_file(tr, user, repo["deploy_key_id"]) as key_path:
+                    push_result = _run_git(
+                        tr,
+                        repo["repo_path"],
+                        ["push", "-u", remote_name, push_refspec],
+                        timeout=NETWORK_TIMEOUT,
+                        key_path=key_path,
+                        allow_fail=True,
+                    )
+                if push_result.code == 0:
+                    remote_pushed = True
+                    # Ensure upstream tracking is set even when the remote branch
+                    # name differs from the local branch name.
+                    _run_git(
+                        tr,
+                        repo["repo_path"],
+                        ["branch", f"--set-upstream-to={remote_name}/{remote_branch_name}", branch],
+                        allow_fail=True,
+                    )
+                else:
+                    remote_push_error = _sanitize((push_result.err or push_result.out).strip() or "推送到远端失败")
             branches = _list_branches_tr(tr, repo["repo_path"])
-        audit["summary"] = branch
-    return {"branches": branches}
+        audit_parts = [branch]
+        if tracking:
+            audit_parts.append(f"tracks {tracking}")
+        if create_remote_branch:
+            audit_parts.append(f"push -> {remote_name}/{remote_branch_name}")
+        audit["summary"] = " ".join(audit_parts)
+    return {"branches": branches, "remotePushed": remote_pushed, "remotePushError": remote_push_error}
 
 
 def checkout_branch(user: User, repo_id: str, name: str) -> dict[str, Any]:
@@ -1637,11 +1709,17 @@ def _network_git(user: User, repo: dict[str, Any], args: list[str], *, operation
         return result
 
 
-def fetch_remote(user: User, repo_id: str, remote: str = "") -> dict[str, Any]:
+def fetch_remote(user: User, repo_id: str, remote: str = "", branch: str = "") -> dict[str, Any]:
     repo = _require_repo(user, repo_id)
     args = ["fetch"]
     if remote:
-        args.append(_validate_remote_name(remote))
+        remote_name = _validate_remote_name(remote)
+        args.append(remote_name)
+        if branch:
+            branch_name = _validate_branch_name(branch)
+            args.append(f"+refs/heads/{branch}:refs/remotes/{remote_name}/{branch}")
+    elif branch:
+        raise ToolboxError("INVALID_INPUT", "指定分支时必须同时指定远端", status_code=400, tool_id=TOOL_ID)
     result = _network_git(user, repo, args, operation="fetch")
     return {"output": (result.out or result.err).strip()[:1000]}
 

@@ -328,6 +328,14 @@ def test_branches_tags_merge_conflict_and_revert(tmp_path: Path) -> None:
     assert any(item["name"] == "main" and item["current"] for item in branches)
     assert any(item["name"] == "feature" for item in branches)
 
+    multi = service.list_commits(USER_A, repo_id, refs=["main", "feature"])
+    subjects = {item["subject"] for item in multi["items"]}
+    assert "feature change" in subjects
+    assert "main change" in subjects
+    with pytest.raises(ToolboxError) as exc:
+        service.list_commits(USER_A, repo_id, refs=["main", "--all"])
+    assert exc.value.code == "INVALID_REF"
+
 
 def test_cherry_pick_conflict_resolution_and_abort(tmp_path: Path) -> None:
     path = make_repo(tmp_path / "repo")
@@ -493,6 +501,61 @@ def test_clone_push_fetch_pull_and_deploy_key_cleanup(tmp_path: Path) -> None:
     assert set(LocalSession.written) == set(LocalSession.removed)
     assert all(not Path(item).exists() for item in LocalSession.written)
 
+    # Create a branch and push it to the remote in one operation.
+    remote_branch = service.create_branch(
+        USER_A,
+        repo_id,
+        name="feature/remote-sync",
+        create_remote_branch=True,
+        remote="origin",
+    )
+    assert remote_branch["remotePushed"] is True
+    assert remote_branch["remotePushError"] is None
+    assert any(item["name"] == "origin/feature/remote-sync" for item in remote_branch["branches"])
+
+    # Create a differently named local branch that explicitly tracks an existing remote branch.
+    tracked = service.create_branch(
+        USER_A,
+        repo_id,
+        name="feature/local-track",
+        from_ref="refs/remotes/origin/feature/remote-sync",
+        tracking_ref="refs/remotes/origin/feature/remote-sync",
+    )
+    assert any(
+        item["name"] == "feature/local-track" and item["upstream"] == "origin/feature/remote-sync"
+        for item in tracked["branches"]
+    )
+
+    # Create a local branch with a remote tracking branch whose name differs.
+    custom = service.create_branch(
+        USER_A,
+        repo_id,
+        name="feature/custom-local",
+        create_remote_branch=True,
+        remote="origin",
+        remote_branch="custom-remote",
+    )
+    assert custom["remotePushed"] is True
+    assert any(
+        item["name"] == "feature/custom-local" and item["upstream"] == "origin/custom-remote"
+        for item in custom["branches"]
+    )
+    assert "refs/heads/custom-remote" in _git(remote, "show-ref")
+
+    with pytest.raises(ToolboxError) as exc:
+        service.create_branch(USER_A, repo_id, name="feature/missing", create_remote_branch=True, remote="nope")
+    assert exc.value.code == "REMOTE_NOT_FOUND"
+    with pytest.raises(ToolboxError) as exc:
+        service.create_branch(
+            USER_A,
+            repo_id,
+            name="feature/both",
+            tracking_ref="refs/remotes/origin/main",
+            create_remote_branch=True,
+            remote="origin",
+        )
+    assert exc.value.code == "INVALID_INPUT"
+
     # Make a new commit in the source repo and push it.
     _git(source, "config", "user.name", "Other")
     _git(source, "config", "user.email", "other@example.com")
@@ -501,7 +564,7 @@ def test_clone_push_fetch_pull_and_deploy_key_cleanup(tmp_path: Path) -> None:
     _git(source, "commit", "-m", "remote change")
     _git(source, "push", "origin", "main")
 
-    service.fetch_remote(USER_A, repo_id, "origin")
+    service.fetch_remote(USER_A, repo_id, "origin", "main")
     overview = service.get_overview(USER_A, repo_id)
     assert overview["status"]["behind"] == 1
 

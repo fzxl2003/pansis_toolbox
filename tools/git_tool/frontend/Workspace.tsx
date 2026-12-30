@@ -2,11 +2,13 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  Clock3,
   GitBranch,
   Loader2,
   RefreshCw,
   Settings,
   SlidersHorizontal,
+  Tag,
 } from 'lucide-react';
 
 import { apiGet } from '../../../frontend/src/api/client';
@@ -15,19 +17,16 @@ import type { Overview, Repo, Server, TabKey } from './types';
 import { API, errorMessage, formatDate, statusKind } from './utils';
 import { ConflictsModal, SettingsModal } from './modals';
 import { ChangesTab } from './ChangesTab';
-import { HistoryTab } from './HistoryTab';
-import { BranchesTab } from './BranchesTab';
+import { BranchesHub } from './BranchesHub';
+import { BranchManagerModal, type BranchManagerMode } from './BranchManagerModal';
 import { FilesTab } from './FilesTab';
-import { RemotesTab } from './RemotesTab';
 import { LogsTab } from './LogsTab';
+import { Modal } from './ui';
 
 const TABS: Array<{ key: TabKey; label: string }> = [
   { key: 'changes', label: '变更' },
-  { key: 'history', label: '历史' },
-  { key: 'branches', label: '分支与标签' },
+  { key: 'branches', label: '分支' },
   { key: 'files', label: '文件' },
-  { key: 'remotes', label: '远端同步' },
-  { key: 'logs', label: '操作记录' },
 ];
 
 export function RepoWorkspace({
@@ -51,6 +50,9 @@ export function RepoWorkspace({
   const [tab, setTab] = useState<TabKey>('changes');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [conflictsOpen, setConflictsOpen] = useState(false);
+  const [logsOpen, setLogsOpen] = useState(false);
+  const [managerMode, setManagerMode] = useState<BranchManagerMode | null>(null);
+  const [manageVersion, setManageVersion] = useState(0);
 
   const loadOverview = useCallback(async () => {
     try {
@@ -69,6 +71,8 @@ export function RepoWorkspace({
     setOverview(null);
     setTab('changes');
     setConflictsOpen(false);
+    setLogsOpen(false);
+    setManagerMode(null);
     void loadOverview();
   }, [repo.id, loadOverview]);
 
@@ -129,6 +133,18 @@ export function RepoWorkspace({
           <button className="gt-btn gt-btn-secondary gt-btn-sm" type="button" onClick={() => void loadOverview()}>
             <RefreshCw size={14} className={loading ? 'gt-spin' : ''} />刷新
           </button>
+          <button className="gt-btn gt-btn-secondary gt-btn-sm" type="button" onClick={() => setLogsOpen(true)}>
+            <Clock3 size={14} />操作记录
+          </button>
+          <button className="gt-btn gt-btn-secondary gt-btn-sm" type="button" onClick={() => setManagerMode('create')}>
+            <GitBranch size={14} />创建分支
+          </button>
+          <button className="gt-btn gt-btn-secondary gt-btn-sm" type="button" onClick={() => setManagerMode('branches')}>
+            <GitBranch size={14} />分支管理
+          </button>
+          <button className="gt-btn gt-btn-secondary gt-btn-sm" type="button" onClick={() => setManagerMode('tags')}>
+            <Tag size={14} />标签管理
+          </button>
           <button className="gt-btn gt-btn-secondary gt-btn-sm" type="button" onClick={() => setSettingsOpen(true)}>
             <Settings size={14} />仓库设置
           </button>
@@ -185,7 +201,7 @@ export function RepoWorkspace({
           >
             {item.label}
             {item.key === 'changes' && status.files.length > 0 && <span>{status.files.length}</span>}
-            {item.key === 'logs' && operation.inProgress && <span>!</span>}
+            {item.key === 'branches' && operation.inProgress && <span>!</span>}
           </button>
         ))}
       </nav>
@@ -201,17 +217,12 @@ export function RepoWorkspace({
             notify={notify}
           />
         )}
-        {tab === 'history' && (
-          <HistoryTab
-            repoId={repo.id}
-            onRefresh={loadOverview}
-            onOpenConflicts={() => setConflictsOpen(true)}
-            notify={notify}
-          />
-        )}
         {tab === 'branches' && (
-          <BranchesTab
+          <BranchesHub
             repoId={repo.id}
+            status={status}
+            syncStrategy={overview.repository.syncStrategy}
+            reloadToken={manageVersion}
             onRefresh={loadOverview}
             onOpenConflicts={() => setConflictsOpen(true)}
             notify={notify}
@@ -220,16 +231,6 @@ export function RepoWorkspace({
         {tab === 'files' && (
           <FilesTab repoId={repo.id} onRefresh={loadOverview} notify={notify} />
         )}
-        {tab === 'remotes' && (
-          <RemotesTab
-            repoId={repo.id}
-            status={status}
-            onRefresh={loadOverview}
-            onOpenConflicts={() => setConflictsOpen(true)}
-            notify={notify}
-          />
-        )}
-        {tab === 'logs' && <LogsTab repoId={repo.id} />}
       </div>
 
       {settingsOpen && (
@@ -239,6 +240,10 @@ export function RepoWorkspace({
           onClose={() => setSettingsOpen(false)}
           onSaved={(updated) => {
             onRepoUpdated(updated);
+            void loadOverview();
+          }}
+          onRemotesChanged={() => {
+            setManageVersion((value) => value + 1);
             void loadOverview();
           }}
           notify={notify}
@@ -254,6 +259,27 @@ export function RepoWorkspace({
           notify={notify}
         />
       )}
+
+      {logsOpen && (
+        <Modal title="操作记录" eyebrow="AUDIT LOG" size="wide" onClose={() => setLogsOpen(false)}>
+          <LogsTab repoId={repo.id} />
+        </Modal>
+      )}
+
+      {managerMode && (
+        <BranchManagerModal
+          repoId={repo.id}
+          mode={managerMode}
+          head={head}
+          onClose={() => setManagerMode(null)}
+          onChanged={() => {
+            setManageVersion((value) => value + 1);
+            void loadOverview();
+          }}
+          notify={notify}
+        />
+      )}
+
     </div>
   );
 }

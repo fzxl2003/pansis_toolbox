@@ -247,3 +247,254 @@ textarea.gt-input { resize: vertical; line-height: 1.5; }
   .gt-rebase-head { flex-wrap: wrap; }
   .gt-filter-bar .gt-field { min-width: 0; flex: 1 1 140px; }
 }
+
+/* Branch hub: secondary tabs inside the 分支 top-level tab */
+.gt-branch-hub { display: grid; gap: 12px; min-width: 0; }
+.gt-subtabs { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0; }
+.gt-subtabs button { display: grid; gap: 2px; min-width: 142px; padding: 9px 14px; border: 1px solid #e2e8f0; border-radius: 9px; background: #fff; color: #64748b; cursor: pointer; font: inherit; text-align: left; transition: background .15s, border-color .15s; }
+.gt-subtabs button strong { color: #334155; font-size: 13px; font-weight: 600; }
+.gt-subtabs button small { color: #94a3b8; font-size: 11px; }
+.gt-subtabs button:hover { border-color: #cbd5e1; background: #f8fafc; }
+.gt-subtabs button.is-active { border-color: #a5b4fc; background: #eef2ff; box-shadow: 0 1px 2px rgba(79, 70, 229, .1); }
+.gt-subtabs button.is-active strong { color: #3730a3; }
+
+/* Commit timeline (VS Code Git timeline style) */
+.gt-active-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 9px 16px; border-bottom: 1px solid #e2e8f0; background: #f8fafc; }
+.gt-timeline-meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 14px 6px 16px; border-bottom: 1px solid #e2e8f0; color: #64748b; font-size: 12px; }
+.gt-timeline-body { max-height: 680px; overflow: auto; padding: 4px 0; }
+.gt-timeline { margin: 0; padding: 4px 10px 8px 4px; list-style: none; }
+.gt-timeline li { margin: 0; padding: 0; }
+.gt-timeline-item { display: flex; align-items: stretch; width: 100%; padding: 0; border: 0; border-radius: 8px; background: transparent; color: inherit; cursor: pointer; font: inherit; text-align: left; }
+.gt-timeline-rail { position: relative; display: flex; flex: 0 0 30px; justify-content: center; padding-top: 15px; }
+.gt-timeline-node { position: relative; z-index: 1; display: grid; place-items: center; width: 11px; height: 11px; border: 2px solid #6366f1; border-radius: 50%; background: #fff; }
+.gt-timeline-item.is-active .gt-timeline-node { width: 17px; height: 17px; margin-top: -3px; border-color: #4f46e5; background: #4f46e5; color: #fff; }
+.gt-timeline-line { position: absolute; top: 26px; bottom: -12px; left: 50%; width: 2px; margin-left: -1px; background: #e2e8f0; }
+.gt-timeline-card { display: grid; flex: 1; gap: 4px; min-width: 0; padding: 9px 10px; border-radius: 8px; transition: background .12s; }
+.gt-timeline-item:hover .gt-timeline-card { background: #f8fafc; }
+.gt-timeline-item.is-active .gt-timeline-card { background: #eef2ff; box-shadow: inset 0 0 0 1px #c7d2fe; }
+.gt-timeline-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.gt-timeline-title strong { color: #334155; font-size: 13px; font-weight: 550; overflow-wrap: anywhere; }
+.gt-timeline-card small { color: #64748b; font-size: 11px; }
+.gt-timeline-card .gt-ref-list { margin-top: 0; }
+
+/* Secondary action list inside commit action modal */
+.gt-action-list { display: grid; gap: 8px; }
+.gt-action-item { display: flex; align-items: flex-start; gap: 10px; width: 100%; padding: 11px 12px; border: 1px solid #e2e8f0; border-radius: 9px; background: #fff; color: #475569; cursor: pointer; font: inherit; text-align: left; }
+.gt-action-item:hover { border-color: #a5b4fc; background: #f8faff; }
+.gt-action-item > span { display: grid; gap: 2px; min-width: 0; }
+.gt-action-item strong { color: #334155; font-size: 13px; }
+.gt-action-item small { color: #64748b; font-size: 11px; line-height: 1.45; }
+
+/* Remote sync action cards (opens modal with options) */
+.gt-sync-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding: 14px 16px; }
+.gt-sync-card { display: flex; align-items: center; gap: 11px; padding: 13px; border: 1px solid #e2e8f0; border-radius: 9px; background: #fff; color: #475569; cursor: pointer; font: inherit; text-align: left; transition: background .15s, border-color .15s, box-shadow .15s; }
+.gt-sync-card:hover { border-color: #a5b4fc; background: #f8faff; box-shadow: 0 1px 3px rgba(79, 70, 229, .1); }
+.gt-sync-card-icon { display: grid; place-items: center; width: 38px; height: 38px; flex: 0 0 auto; border-radius: 10px; background: #eef2ff; color: #4338ca; }
+.gt-sync-card > span:last-child { display: grid; gap: 2px; min-width: 0; }
+.gt-sync-card strong { color: #334155; font-size: 13px; font-weight: 600; }
+.gt-sync-card small { color: #64748b; font-size: 11px; line-height: 1.45; }
+
+.gt-modal .gt-panel { border: 0; border-radius: 0; box-shadow: none; }
+.gt-modal .gt-panel-head { padding: 0 0 10px; }
+.gt-modal .gt-sync-grid .gt-subform { padding: 0; }
+
+@media (max-width: 980px) {
+  .gt-sync-actions { grid-template-columns: 1fr; }
+}
+@media (max-width: 640px) {
+  .gt-subtabs button { min-width: 120px; }
+  .gt-timeline-body { max-height: 460px; }
+}
+
+/* Fused branch hub: refs sidebar + timeline + integrated remote sync */
+.gt-git-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; padding: 12px 16px; }
+.gt-current-branch { display: grid; gap: 3px; min-width: 0; }
+.gt-current-branch .gt-eyebrow { margin-bottom: 0; }
+.gt-current-branch strong { display: flex; align-items: center; gap: 6px; color: #1e293b; font-size: 15px; font-weight: 650; }
+.gt-current-branch small { color: #64748b; font-size: 11px; }
+.gt-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
+.gt-sync-group { display: inline-flex; align-items: center; gap: 4px; padding-right: 8px; margin-right: 2px; border-right: 1px solid #e2e8f0; }
+.gt-git-layout { display: grid; grid-template-columns: 272px minmax(0, 1fr); gap: 14px; align-items: start; min-width: 0; }
+.gt-refs-panel { display: grid; gap: 12px; min-width: 0; }
+.gt-panel-head-compact { padding: 10px 12px; align-items: center; }
+.gt-panel-head-compact h2 { font-size: 13px; }
+.gt-panel-head-compact p { margin-top: 2px; font-size: 11px; }
+.gt-ref-body { max-height: 370px; overflow: auto; padding: 4px 6px 8px; }
+.gt-ref-row { display: flex; align-items: center; gap: 6px; padding: 6px 6px; border-radius: 6px; }
+.gt-ref-row:hover { background: #f8fafc; }
+.gt-ref-row.is-current { background: #eef2ff; }
+.gt-ref-icon { display: grid; width: 22px; height: 22px; flex: 0 0 auto; place-items: center; color: #64748b; }
+.gt-ref-row.is-current .gt-ref-icon { color: #4338ca; }
+.gt-ref-copy { display: grid; flex: 1; gap: 1px; min-width: 0; }
+.gt-ref-copy strong { overflow: hidden; color: #334155; font-size: 12px; font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }
+.gt-ref-copy small { overflow: hidden; color: #64748b; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.gt-ref-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 0; opacity: .55; transition: opacity .12s; }
+.gt-ref-row:hover .gt-ref-actions, .gt-ref-row:focus-within .gt-ref-actions, .gt-ref-row.is-current .gt-ref-actions { opacity: 1; }
+.gt-ref-actions .gt-icon-btn { width: 24px; height: 24px; }
+.gt-ref-row-remote { opacity: .85; }
+.gt-ref-divider { margin: 8px 6px 4px; color: #94a3b8; font-size: 10px; font-weight: 650; letter-spacing: .05em; text-transform: uppercase; }
+.gt-ref-empty { padding: 16px 8px; color: #94a3b8; font-size: 12px; text-align: center; }
+.gt-git-main { min-width: 0; }
+.gt-git-main .gt-history-layout { grid-template-columns: minmax(280px, .85fr) minmax(0, 1.2fr); }
+.gt-remote-manager-list { display: grid; gap: 8px; }
+.gt-remote-manager-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 10px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; }
+.gt-remote-edit-form { display: grid; gap: 7px; width: 100%; }
+.gt-remote-edit-form strong { color: #334155; font-size: 13px; }
+.gt-remote-add-form { padding-top: 10px; border-top: 1px solid #e2e8f0; }
+.gt-form-actions-right { display: flex; justify-content: flex-end; }
+
+@media (max-width: 1180px) {
+  .gt-git-layout { grid-template-columns: 1fr; }
+  .gt-refs-panel { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .gt-git-main .gt-history-layout { grid-template-columns: 1fr; }
+}
+@media (max-width: 640px) {
+  .gt-refs-panel { grid-template-columns: 1fr; }
+  .gt-toolbar-actions { justify-content: flex-start; }
+  .gt-sync-group { padding-right: 0; margin-right: 0; border-right: 0; }
+  .gt-ref-actions { opacity: 1; }
+}
+
+/* Multi-branch timeline graph */
+.gt-git-layout.gt-git-layout-single { grid-template-columns: 1fr; }
+.gt-timeline { padding: 4px 10px 8px 6px; }
+.gt-timeline li { height: 56px; }
+.gt-timeline-item { height: 56px; align-items: center; gap: 4px; }
+.gt-timeline-graph { display: flex; height: 56px; flex: 0 0 auto; align-items: center; }
+.gt-graph-svg { display: block; flex: 0 0 auto; }
+.gt-timeline-card { height: 48px; box-sizing: border-box; align-content: center; gap: 3px; padding: 6px 10px; overflow: hidden; }
+.gt-timeline-title { flex-wrap: nowrap; overflow: hidden; }
+.gt-timeline-title strong { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gt-timeline-title .gt-ref-list { flex: 0 1 auto; flex-wrap: nowrap; max-width: 50%; overflow: hidden; }
+.gt-selected-refs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 9px 16px; border-bottom: 1px solid #e2e8f0; background: #fcfdff; }
+.gt-ref-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border: 1px solid #e2e8f0; border-radius: 999px; background: #f8fafc; color: #475569; font-size: 11px; }
+.gt-ref-chip.is-current { border-color: #bbf7d0; background: #f0fdf4; color: #166534; }
+.gt-ref-chip.is-upstream { border-color: #bfdbfe; background: #eff6ff; color: #1d4ed8; }
+.gt-ref-chip em { padding: 1px 5px; border-radius: 999px; background: rgba(15, 23, 42, .06); font-size: 10px; font-style: normal; }
+
+/* Branch / tracking picker modal */
+.gt-picker-section { display: grid; gap: 8px; }
+.gt-picker-section h4 { margin: 0; color: #334155; font-size: 12px; font-weight: 650; }
+.gt-picker-cards { display: grid; gap: 7px; }
+.gt-picker-card { display: flex; align-items: center; gap: 9px; width: 100%; padding: 9px 10px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; color: #475569; cursor: pointer; font: inherit; text-align: left; }
+.gt-picker-card:hover { border-color: #c7d2fe; background: #f8faff; }
+.gt-picker-card.is-selected { border-color: #818cf8; background: #eef2ff; }
+.gt-picker-check { display: grid; width: 18px; height: 18px; flex: 0 0 auto; place-items: center; border: 1px solid #cbd5e1; border-radius: 4px; background: #fff; color: #fff; }
+.gt-picker-card.is-selected .gt-picker-check { border-color: #4f46e5; background: #4f46e5; }
+.gt-picker-copy { display: grid; gap: 2px; min-width: 0; }
+.gt-picker-copy strong { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; color: #334155; font-size: 13px; }
+.gt-picker-copy small { color: #64748b; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gt-picker-empty { padding: 9px 10px; border: 1px dashed #cbd5e1; border-radius: 8px; background: #f8fafc; color: #94a3b8; font-size: 12px; }
+.gt-picker-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+.gt-picker-list { display: grid; gap: 3px; max-height: 290px; overflow: auto; padding-right: 2px; }
+.gt-picker-option { display: flex; align-items: flex-start; gap: 7px; padding: 6px 8px; border-radius: 6px; color: #475569; cursor: pointer; font-size: 12px; }
+.gt-picker-option:hover { background: #f8fafc; }
+.gt-picker-option input { margin-top: 3px; accent-color: #4f46e5; }
+.gt-picker-option > span:last-child { display: flex; flex: 1; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
+.gt-picker-option strong { color: #334155; font-size: 12px; font-weight: 550; }
+.gt-picker-option small { flex-basis: 100%; color: #64748b; font-size: 10px; }
+
+/* Branch & tag manager modal */
+.gt-manager-section { display: grid; gap: 6px; }
+.gt-manager-head { display: flex; align-items: center; justify-content: space-between; color: #334155; font-size: 12px; font-weight: 650; }
+.gt-manager-head small { color: #64748b; font-size: 11px; font-weight: 400; }
+.gt-manager-list { display: grid; gap: 2px; padding: 4px; border: 1px solid #e2e8f0; border-radius: 8px; max-height: 250px; overflow: auto; }
+.gt-manager-list .gt-ref-actions { opacity: 1; }
+
+.gt-picker-option.is-current { background: #f0fdf4; }
+.gt-picker-option.is-current:hover { background: #ecfdf5; }
+.gt-picker-option-body { display: flex; flex: 1; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
+.gt-picker-option-body small { flex-basis: 100%; color: #64748b; font-size: 10px; }
+
+.gt-picker-option.is-dynamic { background: #f8fafc; }
+.gt-picker-option.is-dynamic:hover { background: #f1f5f9; }
+.gt-picker-divider { height: 1px; margin: 4px 4px; background: #e2e8f0; }
+
+/* Branch manager hub & create-branch form */
+.gt-branch-hub-actions { display: grid; gap: 10px; }
+.gt-hub-action { display: flex; align-items: center; gap: 12px; width: 100%; padding: 14px; border: 1px solid #e2e8f0; border-radius: 10px; background: #fff; color: #475569; cursor: pointer; font: inherit; text-align: left; transition: border-color .15s, background .15s, box-shadow .15s; }
+.gt-hub-action:hover { border-color: #a5b4fc; background: #f8faff; box-shadow: 0 2px 6px rgba(79, 70, 229, .1); }
+.gt-hub-icon { display: grid; width: 40px; height: 40px; flex: 0 0 auto; place-items: center; border-radius: 10px; background: #eef2ff; color: #4338ca; }
+.gt-hub-copy { display: grid; gap: 3px; min-width: 0; }
+.gt-hub-copy strong { color: #1e293b; font-size: 14px; font-weight: 650; }
+.gt-hub-copy small { color: #64748b; font-size: 12px; line-height: 1.45; }
+.gt-hub-action-primary { border-color: #4f46e5; background: #4f46e5; box-shadow: 0 2px 8px rgba(79, 70, 229, .25); }
+.gt-hub-action-primary:hover { border-color: #4338ca; background: #4338ca; }
+.gt-hub-action-primary .gt-hub-icon { background: rgba(255, 255, 255, .18); color: #fff; }
+.gt-hub-action-primary .gt-hub-copy strong { color: #fff; }
+.gt-hub-action-primary .gt-hub-copy small { color: rgba(255, 255, 255, .85); }
+.gt-mode-switch { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.gt-mode-switch button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 35px; padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 7px; background: #fff; color: #475569; cursor: pointer; font: inherit; font-size: 12px; font-weight: 500; }
+.gt-mode-switch button:hover { border-color: #a5b4fc; background: #f8faff; }
+.gt-mode-switch button.is-active { border-color: #4f46e5; background: #eef2ff; color: #3730a3; box-shadow: inset 0 0 0 1px #4f46e5; }
+.gt-picker-note { padding: 9px 10px; border: 1px solid #c7d2fe; border-radius: 8px; background: #eef2ff; color: #3730a3; font-size: 12px; line-height: 1.5; }
+.gt-picker-note code { padding: 1px 4px; border-radius: 4px; background: rgba(255, 255, 255, .7); }
+
+/* Remote repository section inside repository settings modal */
+.gt-settings-remotes { display: grid; gap: 10px; padding-top: 14px; margin-top: 4px; border-top: 1px solid #e2e8f0; }
+.gt-settings-remotes-head h4 { margin: 0; color: #1e293b; font-size: 14px; font-weight: 650; }
+.gt-settings-remotes-head p { margin: 4px 0 0; color: #64748b; font-size: 12px; line-height: 1.5; }
+.gt-settings-remotes .gt-remote-add-form { border-top: 0; padding-top: 0; }
+
+/* Create-branch start point picker */
+.gt-base-picker-button { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 9px 11px; border: 1px solid #cbd5e1; border-radius: 7px; background: #f8fafc; color: #334155; cursor: pointer; font: inherit; text-align: left; }
+.gt-base-picker-button:hover { border-color: #a5b4fc; background: #f8faff; }
+.gt-base-picker-button > span { display: grid; gap: 2px; min-width: 0; }
+.gt-base-picker-button strong { overflow: hidden; font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.gt-base-picker-button small { color: #64748b; font-size: 11px; }
+.gt-picker-toolbar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }
+.gt-search-input { position: relative; display: flex; align-items: center; }
+.gt-search-input > svg { position: absolute; left: 10px; color: #94a3b8; pointer-events: none; }
+.gt-search-input .gt-input { padding-left: 30px; }
+.gt-picker-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; min-width: 0; }
+.gt-picker-row-button { display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 8px 9px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: #475569; cursor: pointer; font: inherit; text-align: left; }
+.gt-picker-row-button:hover { border-color: #c7d2fe; background: #f8faff; }
+.gt-picker-row-icon { display: grid; width: 22px; height: 22px; flex: 0 0 auto; place-items: center; border-radius: 6px; background: #eef2ff; color: #4338ca; }
+.gt-picker-row-button .gt-picker-option-body { display: flex; flex: 1; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.gt-picker-row-button .gt-picker-option-body strong { color: #334155; font-size: 12px; font-weight: 600; }
+.gt-picker-row-button .gt-picker-option-body small { flex-basis: 100%; overflow: hidden; color: #64748b; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.gt-picker-row-button .gt-ref-list { margin-top: 0; }
+@media (max-width: 760px) {
+  .gt-picker-columns { grid-template-columns: 1fr; }
+}
+
+.gt-manager-search { display: flex; align-items: center; gap: 10px; }
+.gt-manager-search .gt-search-input { flex: 1; min-width: 0; }
+.gt-manager-search small { color: #64748b; font-size: 11px; white-space: nowrap; }
+
+.gt-picker-row-button.is-active { border-color: #818cf8; background: #eef2ff; }
+.gt-picker-selected-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 9px 10px; border: 1px solid #c7d2fe; border-radius: 8px; background: #f5f7ff; }
+.gt-picker-selected-head > div { display: flex; flex: 1; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
+.gt-picker-selected-head strong { color: #312e81; font-size: 13px; font-weight: 650; }
+.gt-picker-selected-head small { flex-basis: 100%; overflow: hidden; color: #64748b; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Polished start-point picker */
+.gt-picker-columns > .gt-picker-section { padding: 10px; border: 1px solid #e2e8f0; border-radius: 10px; background: #fcfdff; }
+.gt-picker-columns > .gt-picker-section > h4 { margin-bottom: 2px; color: #475569; font-size: 11px; font-weight: 650; letter-spacing: .02em; }
+.gt-picker-columns .gt-picker-list { max-height: 340px; gap: 3px; }
+.gt-picker-row-button { border: 1px solid transparent; border-radius: 8px; padding: 8px 9px; }
+.gt-picker-row-button.is-active { border-color: #818cf8; background: #eef2ff; box-shadow: inset 0 0 0 1px rgba(79, 70, 229, .12); }
+.gt-picker-row-button.is-active .gt-picker-row-icon { background: #4f46e5; color: #fff; }
+
+/* Refine picker branch rows */
+.gt-picker-columns > .gt-picker-section > h4 { margin: 0 0 4px; padding-bottom: 7px; border-bottom: 1px solid #e2e8f0; }
+.gt-picker-row-title { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; }
+.gt-picker-row-title strong { flex: 0 1 auto; min-width: 0; overflow: hidden; color: #334155; font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.gt-picker-row-title .gt-badge { flex: 0 0 auto; padding: 2px 6px; font-size: 10px; }
+.gt-picker-row-button .gt-picker-option-body > small { display: block; flex-basis: 100%; overflow: hidden; color: #64748b; font-size: 10px; line-height: 1.45; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Picker column alignment & compact commit rows */
+.gt-picker-columns { align-items: start; }
+.gt-picker-columns > .gt-picker-section { align-content: start; }
+.gt-picker-commit-row { align-items: center; padding: 5px 8px; border-radius: 6px; }
+.gt-picker-commit-row .gt-picker-row-icon { width: 20px; height: 20px; }
+.gt-picker-commit-row .gt-picker-option-body { gap: 2px; }
+.gt-picker-commit-row .gt-picker-option-body > small { line-height: 1.25; }
+.gt-picker-ref-chip { flex: 0 0 auto; max-width: 92px; overflow: hidden; padding: 1px 5px; border-radius: 999px; background: #eef2ff; color: #4338ca; font-size: 9px; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+.gt-picker-commit-row .gt-picker-row-title .gt-badge { padding: 1px 5px; font-size: 9px; }
+
+.gt-start-picker { display: grid; gap: 10px; padding: 11px; border: 1px solid #e2e8f0; border-radius: 9px; background: #f8fafc; }
+.gt-picker-current-line { color: #64748b; font-size: 11px; }
+.gt-picker-current-line strong { color: #334155; font-weight: 600; }
+
+.gt-picker-head-row { margin-bottom: 4px; border-bottom: 1px solid #e2e8f0; border-radius: 8px 8px 4px 4px; }

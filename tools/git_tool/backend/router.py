@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, WebSocket
 from pydantic import BaseModel, Field
 
 from backend.app.core.security import require_user
@@ -119,6 +119,11 @@ class RebaseStartPayload(BaseModel):
     baseRef: str = Field(min_length=1, max_length=200)
     headRef: str = Field(default="HEAD", max_length=200)
     todo: list[RebaseTodoItem] = Field(min_length=1, max_length=service.MAX_REBASE_COMMITS)
+
+
+class TerminalCommandPayload(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    command: str = Field(min_length=1, max_length=500)
 
 
 class BranchCommitFilePayload(BaseModel):
@@ -709,3 +714,31 @@ def get_preferences(request: Request) -> dict[str, Any]:
 def save_preferences(request: Request, payload: dict[str, str]) -> dict[str, Any]:
     user = require_user(request)
     return {"preferences": service.save_preferences(user, payload)}
+
+
+@router.get("/terminal-commands")
+def list_terminal_commands(request: Request) -> dict[str, Any]:
+    user = require_user(request)
+    return {"commands": service.list_terminal_commands(user)}
+
+
+@router.post("/terminal-commands", status_code=201)
+def create_terminal_command(request: Request, payload: TerminalCommandPayload) -> dict[str, Any]:
+    user = require_user(request)
+    return {"command": service.create_terminal_command(user, name=payload.name, command=payload.command)}
+
+
+@router.delete("/terminal-commands/{command_id}")
+def delete_terminal_command(request: Request, command_id: str) -> dict[str, Any]:
+    user = require_user(request)
+    return service.delete_terminal_command(user, command_id)
+
+
+@router.websocket("/ws/terminal")
+async def terminal_ws_route(
+    websocket: WebSocket,
+    repositoryId: str,
+    cols: int = 80,
+    rows: int = 24,
+) -> None:
+    await service.terminal_websocket(websocket, repositoryId, cols=cols, rows=rows)

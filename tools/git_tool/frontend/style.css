@@ -732,3 +732,40 @@ textarea.gt-input { resize: vertical; line-height: 1.5; }
 .gt-edit-mode.is-danger.is-active strong { color: #991b1b; }
 .gt-edit-mode.is-disabled { opacity: .55; cursor: not-allowed; }
 .gt-edit-modes { display: grid; gap: 6px; }
+
+/* Git tool SSH terminal tab */
+.gt-terminal-panel { display: flex; flex-direction: column; height: min(72vh, 760px); min-height: 420px; overflow: hidden; background: #0f172a; }
+.gt-terminal-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 8px 12px; border-bottom: 1px solid #1e293b; background: #111c33; color: #e2e8f0; }
+.gt-terminal-title { display: flex; align-items: center; gap: 7px; min-width: 0; font-size: 12px; }
+.gt-terminal-title strong { font-size: 13px; font-weight: 650; }
+.gt-terminal-title > span { overflow: hidden; color: #94a3b8; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.gt-terminal-title code { color: #cbd5e1; font-size: 11px; }
+.gt-terminal-status-group { display: flex; align-items: center; gap: 8px; }
+.gt-terminal-status { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; font-size: 11px; }
+.gt-terminal-status.is-connecting { background: #1e3a5f; color: #93c5fd; }
+.gt-terminal-status.is-connected { background: #143d2b; color: #86efac; }
+.gt-terminal-status.is-error { background: #4c1d1d; color: #fca5a5; }
+.gt-terminal-status.is-closed { background: #42331a; color: #fde68a; }
+.gt-terminal-wrapper { position: relative; flex: 1; min-height: 0; overflow: hidden; background: #0f172a; }
+.gt-terminal-container { width: 100%; height: 100%; padding: 6px 8px; box-sizing: border-box; }
+.gt-terminal-container .xterm { height: 100%; }
+.gt-terminal-container .xterm-viewport { overflow-y: auto; }
+.gt-terminal-overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 11px; background: rgba(15, 23, 42, .93); color: #fca5a5; font-size: 13px; text-align: center; padding: 20px; }
+
+.gt-terminal-toolbar-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.gt-terminal-commands-wrap { position: relative; }
+.gt-terminal-commands-menu { position: absolute; top: calc(100% + 6px); right: 0; z-index: 30; display: flex; flex-direction: column; width: min(340px, 82vw); max-height: 380px; overflow: auto; padding: 6px; border: 1px solid #334155; border-radius: 9px; background: #1e293b; box-shadow: 0 14px 32px rgba(2, 6, 23, .45); color: #e2e8f0; }
+.gt-terminal-menu-section { padding: 6px 8px 4px; color: #94a3b8; font-size: 10px; letter-spacing: .04em; text-transform: uppercase; }
+.gt-terminal-menu-item { display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 7px 8px; border: 0; border-radius: 6px; background: transparent; color: #e2e8f0; cursor: pointer; font: inherit; text-align: left; }
+.gt-terminal-menu-item:hover:not(:disabled), .gt-terminal-menu-item:focus-visible { background: #334155; }
+.gt-terminal-menu-item:disabled { cursor: not-allowed; opacity: .45; }
+.gt-terminal-menu-item strong { font-size: 12px; font-weight: 600; }
+.gt-terminal-menu-item code { overflow: hidden; color: #93c5fd; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.gt-terminal-menu-footer { display: flex; justify-content: flex-end; margin-top: 4px; padding: 6px 8px 2px; border-top: 1px solid #334155; }
+.gt-terminal-menu-footer .gt-link-btn { color: #93c5fd; background: transparent; border: 0; cursor: pointer; font: inherit; font-size: 12px; }
+.gt-terminal-cmd-list { display: grid; gap: 6px; max-height: 260px; overflow: auto; margin-bottom: 12px; }
+.gt-terminal-cmd-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc; }
+.gt-terminal-cmd-row > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.gt-terminal-cmd-row strong { color: #1e293b; font-size: 12px; }
+.gt-terminal-cmd-row code { overflow: hidden; color: #4338ca; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.gt-terminal-cmd-form { display: grid; gap: 10px; padding-top: 10px; border-top: 1px solid #e2e8f0; }

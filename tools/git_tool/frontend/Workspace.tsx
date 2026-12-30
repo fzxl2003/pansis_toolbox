@@ -19,6 +19,7 @@ import { ChangesTab } from './ChangesTab';
 import { BranchesHub } from './BranchesHub';
 import { BranchManagerModal, type BranchManagerMode } from './BranchManagerModal';
 import { FilesTab } from './FilesTab';
+import { TerminalTab } from './TerminalTab';
 import { LogsTab } from './LogsTab';
 import { Modal } from './ui';
 
@@ -26,6 +27,7 @@ const TABS: Array<{ key: TabKey; label: string }> = [
   { key: 'changes', label: '变更' },
   { key: 'branches', label: '分支' },
   { key: 'files', label: '文件' },
+  { key: 'terminal', label: '终端' },
 ];
 
 export function RepoWorkspace({
@@ -237,6 +239,14 @@ export function RepoWorkspace({
             repoId={repo.id}
             onRefresh={loadOverview}
             onOpenConflicts={() => setConflictsOpen(true)}
+            notify={notify}
+          />
+        )}
+        {tab === 'terminal' && (
+          <TerminalTab
+            repoId={repo.id}
+            repoPath={overview.repository.repoPath}
+            serverName={overview.repository.serverName || overview.repository.serverId}
             notify={notify}
           />
         )}

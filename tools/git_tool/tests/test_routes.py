@@ -173,3 +173,43 @@ def test_routes_repository_workspace_flow(client: TestClient, tmp_path: Path) ->
     assert removed.status_code == 200
     assert repo_path.exists()
     assert client.get(f"/api/tools/git-tool/repositories/{repo_id}").status_code == 404
+
+
+def test_terminal_commands_crud(client: TestClient) -> None:
+    client.cookies.clear()
+    assert client.get("/api/tools/git-tool/terminal-commands").status_code == 401
+    login = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+    assert login.status_code == 200
+
+    created = client.post(
+        "/api/tools/git-tool/terminal-commands",
+        json={"name": "查看最近提交", "command": "git log -5 --oneline"},
+    )
+    assert created.status_code == 201, created.text
+    command = created.json()["command"]
+    assert command["name"] == "查看最近提交"
+    assert command["command"] == "git log -5 --oneline"
+
+    listed = client.get("/api/tools/git-tool/terminal-commands")
+    assert listed.status_code == 200
+    assert any(item["id"] == command["id"] for item in listed.json()["commands"])
+
+    invalid_newline = client.post(
+        "/api/tools/git-tool/terminal-commands",
+        json={"name": "多行", "command": "git status\ngit diff"},
+    )
+    assert invalid_newline.status_code == 400
+
+    blank = client.post(
+        "/api/tools/git-tool/terminal-commands",
+        json={"name": "   ", "command": "git status"},
+    )
+    assert blank.status_code in (400, 422)
+
+    deleted = client.delete(f"/api/tools/git-tool/terminal-commands/{command['id']}")
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted"] is True
+
+    listed_after = client.get("/api/tools/git-tool/terminal-commands")
+    assert all(item["id"] != command["id"] for item in listed_after.json()["commands"])
+    assert client.delete(f"/api/tools/git-tool/terminal-commands/{command['id']}").status_code == 404

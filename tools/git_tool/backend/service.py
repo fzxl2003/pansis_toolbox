@@ -7,7 +7,9 @@ preferences; repository contents never leave the SSH server.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
+import json
 import posixpath
 import re
 import shlex
@@ -19,12 +21,16 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
+from starlette.websockets import WebSocketDisconnect
+
+from backend.app.core.config import get_settings
 from backend.app.core.errors import ToolboxError
 from backend.app.db.database import user_tool_connection_context
 from backend.app.services import github_key_service, ssh_connection_service, ssh_server_service
-from backend.app.services.auth_service import User
+from backend.app.services.auth_service import User, get_user_by_session_token
 from backend.app.services.data_management import DataCategory, register_tool_categories
 from backend.app.services.ssh_connection_service import SSHConnectionSpec
+from backend.app.services.tool_access_service import require_tool_access
 
 TOOL_ID = "git_tool"
 DEFAULT_TIMEOUT = 30
@@ -47,7 +53,7 @@ register_tool_categories(
     [
         DataCategory(
             "config",
-            ["git_repositories", "git_rebase_plans", "git_ui_prefs"],
+            ["git_repositories", "git_rebase_plans", "git_ui_prefs", "git_terminal_commands"],
             None,
             "Git 仓库注册与配置",
         ),
@@ -121,6 +127,13 @@ def init_database(user_id: str) -> None:
                 push INTEGER NOT NULL DEFAULT 0,
                 force_push_confirmed INTEGER NOT NULL DEFAULT 0,
                 rewritten INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS git_terminal_commands (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                command TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -2928,3 +2941,176 @@ def save_preferences(user: User, values: dict[str, str]) -> dict[str, str]:
             )
         rows = conn.execute("SELECT key, value FROM git_ui_prefs").fetchall()
     return {row["key"]: row["value"] for row in rows}
+
+
+def _public_terminal_command(row: Any) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "command": row["command"],
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
+    }
+
+
+def list_terminal_commands(user: User) -> list[dict[str, Any]]:
+    init_database(user.id)
+    with user_tool_connection_context(user.id, TOOL_ID) as conn:
+        rows = conn.execute(
+            "SELECT * FROM git_terminal_commands ORDER BY name COLLATE NOCASE, created_at"
+        ).fetchall()
+    return [_public_terminal_command(row) for row in rows]
+
+
+def create_terminal_command(user: User, *, name: str, command: str) -> dict[str, Any]:
+    label = (name or "").strip()
+    text = (command or "").strip()
+    if not label:
+        raise ToolboxError("INVALID_INPUT", "命令名称不能为空", status_code=400, tool_id=TOOL_ID)
+    if len(label) > 80:
+        raise ToolboxError("INVALID_INPUT", "命令名称过长", status_code=400, tool_id=TOOL_ID)
+    if not text:
+        raise ToolboxError("INVALID_INPUT", "命令内容不能为空", status_code=400, tool_id=TOOL_ID)
+    if len(text) > 500:
+        raise ToolboxError("INVALID_INPUT", "命令内容过长", status_code=400, tool_id=TOOL_ID)
+    if "\n" in text or "\r" in text or "\x00" in text:
+        raise ToolboxError("INVALID_INPUT", "快捷命令只能为单行文本，不能包含换行符", status_code=400, tool_id=TOOL_ID)
+    init_database(user.id)
+    command_id = uuid.uuid4().hex
+    now = _now()
+    with user_tool_connection_context(user.id, TOOL_ID) as conn:
+        conn.execute(
+            "INSERT INTO git_terminal_commands(id, name, command, created_at, updated_at) VALUES(?,?,?,?,?)",
+            (command_id, label, text, now, now),
+        )
+        row = conn.execute("SELECT * FROM git_terminal_commands WHERE id=?", (command_id,)).fetchone()
+    return _public_terminal_command(row)
+
+
+def delete_terminal_command(user: User, command_id: str) -> dict[str, Any]:
+    init_database(user.id)
+    with user_tool_connection_context(user.id, TOOL_ID) as conn:
+        result = conn.execute("DELETE FROM git_terminal_commands WHERE id=?", (command_id,))
+    if result.rowcount == 0:
+        raise ToolboxError("TERMINAL_COMMAND_NOT_FOUND", "快捷命令不存在", status_code=404, tool_id=TOOL_ID)
+    return {"deleted": True}
+
+
+# ============================================================
+# Interactive SSH terminal
+# ============================================================
+
+
+async def _handle_terminal_control(channel: Any, text: str) -> bool:
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    message_type = payload.get("type")
+    if message_type == "resize":
+        cols = max(20, min(int(payload.get("cols") or 80), 400))
+        rows = max(5, min(int(payload.get("rows") or 24), 120))
+        await asyncio.to_thread(channel.resize_pty, width=cols, height=rows)
+        return True
+    if message_type == "ping":
+        return True
+    if message_type == "input":
+        await asyncio.to_thread(channel.send, payload.get("data") or "")
+        return True
+    return False
+
+
+async def terminal_websocket(
+    websocket: Any,
+    repository_id: str,
+    *,
+    cols: int = 80,
+    rows: int = 24,
+) -> None:
+    await websocket.accept()
+    token = websocket.cookies.get(get_settings().session_cookie_name)
+    user = get_user_by_session_token(token)
+    if user is None:
+        await websocket.send_json({"type": "error", "message": "未登录或登录已过期，请刷新页面重新登录"})
+        await websocket.close(code=4401)
+        return
+    try:
+        require_tool_access(TOOL_ID, user)
+        repo = _require_repo(user, repository_id)
+        spec = _ssh_spec(user, repo["server_id"], timeout=20)
+    except ToolboxError as exc:
+        await websocket.send_json({"type": "error", "message": exc.message})
+        await websocket.close(code=4404)
+        return
+
+    lease: Any = None
+    channel: Any = None
+    try:
+        lease = await asyncio.to_thread(ssh_connection_service.borrow_client, spec)
+        cols = max(20, min(int(cols) or 80, 400))
+        rows = max(5, min(int(rows) or 24, 120))
+        channel = await asyncio.to_thread(lease.invoke_shell, "xterm-256color", cols, rows)
+        channel.settimeout(0.0)
+        await websocket.send_json({"type": "status", "status": "connected"})
+        await asyncio.to_thread(channel.send, f"cd -- {shlex.quote(repo['repo_path'])}\n")
+
+        async def read_ssh() -> None:
+            while True:
+                try:
+                    if channel.recv_ready():
+                        data = await asyncio.to_thread(channel.recv, 32768)
+                        if data:
+                            await websocket.send_json({"type": "output", "data": data.decode("utf-8", errors="replace")})
+                    if channel.recv_stderr_ready():
+                        data = await asyncio.to_thread(channel.recv_stderr, 32768)
+                        if data:
+                            await websocket.send_json({"type": "output", "data": data.decode("utf-8", errors="replace")})
+                    if channel.exit_status_ready():
+                        await websocket.send_json({"type": "status", "status": "closed"})
+                        break
+                except Exception:
+                    break
+                await asyncio.sleep(0.02)
+
+        async def read_ws() -> None:
+            while True:
+                message = await websocket.receive()
+                if message.get("type") == "websocket.disconnect":
+                    raise WebSocketDisconnect()
+                if message.get("text") is not None:
+                    text = message["text"]
+                    if text.startswith("{") and await _handle_terminal_control(channel, text):
+                        continue
+                    await asyncio.to_thread(channel.send, text)
+                elif message.get("bytes") is not None:
+                    await asyncio.to_thread(channel.send, message["bytes"])
+
+        tasks = [asyncio.create_task(read_ssh()), asyncio.create_task(read_ws())]
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        for task in done:
+            exc = task.exception()
+            if exc and not isinstance(exc, (WebSocketDisconnect, asyncio.CancelledError)):
+                try:
+                    await websocket.send_json({"type": "error", "message": str(exc)})
+                except Exception:
+                    pass
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:  # noqa: BLE001
+        try:
+            await websocket.send_json({"type": "error", "message": _sanitize(str(exc)) or "终端连接失败"})
+        except Exception:
+            pass
+    finally:
+        if channel is not None:
+            try:
+                channel.close()
+            except Exception:
+                pass
+        if lease is not None:
+            try:
+                lease.close()
+            except Exception:
+                pass

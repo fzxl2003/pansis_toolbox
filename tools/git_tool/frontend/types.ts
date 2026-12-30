@@ -60,12 +60,19 @@ export type RebasePlanState = {
 };
 
 export type OperationState = {
-  kind: 'none' | 'merge' | 'rebase' | 'cherry-pick' | 'revert';
+  kind: 'none' | 'merge' | 'rebase' | 'cherry-pick' | 'revert' | 'commit-edit';
   inProgress: boolean;
   conflicts: StatusFile[];
   conflictCount: number;
   canContinue: boolean;
   rebasePlan?: RebasePlanState | null;
+  commitEdit?: {
+    branchName: string;
+    selectedCommitSha: string;
+    selectedCommitLabel: string;
+    mode: string;
+    newBranchName: string;
+  };
 };
 
 export type Remote = { name: string; fetchUrl: string; pushUrl: string };

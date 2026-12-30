@@ -924,7 +924,7 @@ export function ConflictsModal({
 
   return (
     <Modal
-      title={`解决冲突 · ${operation.kind}`}
+      title={`解决冲突 · ${operation.kind === 'commit-edit' ? '历史提交修改' : operation.kind}`}
       eyebrow="CONFLICT RESOLUTION"
       size="wide"
       onClose={onClose}
@@ -947,7 +947,7 @@ export function ConflictsModal({
       {error && <div className="gt-alert error" role="alert">{error}</div>}
       {allResolved ? (
         <div className="gt-alert success" role="status">
-          <CheckCircle2 size={16} />所有冲突文件已标记为已解决，可以点击「继续」完成 {operation.kind}。
+          <CheckCircle2 size={16} />所有冲突文件已标记为已解决，可以点击「继续」完成{operation.kind === 'commit-edit' ? '历史提交修改重放' : operation.kind}。
         </div>
       ) : (
         <div className="gt-conflict-layout">

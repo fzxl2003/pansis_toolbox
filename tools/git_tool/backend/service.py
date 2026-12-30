@@ -107,9 +107,77 @@ def init_database(user_id: str) -> None:
                 value TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS git_commit_edit_ops (
+                repo_id TEXT PRIMARY KEY,
+                branch_ref TEXT NOT NULL DEFAULT '',
+                branch_name TEXT NOT NULL DEFAULT '',
+                source_tip_sha TEXT NOT NULL DEFAULT '',
+                selected_commit_sha TEXT NOT NULL,
+                selected_commit_label TEXT NOT NULL DEFAULT '',
+                new_commit_sha TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                new_branch_name TEXT NOT NULL DEFAULT '',
+                worktree_dir TEXT NOT NULL,
+                push INTEGER NOT NULL DEFAULT 0,
+                force_push_confirmed INTEGER NOT NULL DEFAULT 0,
+                rewritten INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
     _initialized_dbs.add(user_id)
+
+
+def _active_commit_edit_op(user_id: str, repo_id: str) -> dict[str, Any] | None:
+    init_database(user_id)
+    with user_tool_connection_context(user_id, TOOL_ID) as conn:
+        row = conn.execute("SELECT * FROM git_commit_edit_ops WHERE repo_id=?", (repo_id,)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def _save_commit_edit_op(user_id: str, repo_id: str, values: dict[str, Any]) -> None:
+    init_database(user_id)
+    now = _now()
+    with user_tool_connection_context(user_id, TOOL_ID) as conn:
+        conn.execute(
+            """INSERT INTO git_commit_edit_ops
+               (repo_id, branch_ref, branch_name, source_tip_sha, selected_commit_sha, selected_commit_label,
+                new_commit_sha, mode, new_branch_name, worktree_dir, push, force_push_confirmed, rewritten,
+                created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(repo_id) DO UPDATE SET
+                 branch_ref=excluded.branch_ref, branch_name=excluded.branch_name,
+                 source_tip_sha=excluded.source_tip_sha, selected_commit_sha=excluded.selected_commit_sha,
+                 selected_commit_label=excluded.selected_commit_label, new_commit_sha=excluded.new_commit_sha,
+                 mode=excluded.mode, new_branch_name=excluded.new_branch_name,
+                 worktree_dir=excluded.worktree_dir, push=excluded.push,
+                 force_push_confirmed=excluded.force_push_confirmed, rewritten=excluded.rewritten,
+                 updated_at=excluded.updated_at""",
+            (
+                repo_id,
+                values.get("branch_ref", ""),
+                values.get("branch_name", ""),
+                values.get("source_tip_sha", ""),
+                values.get("selected_commit_sha", ""),
+                values.get("selected_commit_label", ""),
+                values.get("new_commit_sha", ""),
+                values.get("mode", "new_branch"),
+                values.get("new_branch_name", ""),
+                values.get("worktree_dir", ""),
+                int(bool(values.get("push", False))),
+                int(bool(values.get("force_push_confirmed", False))),
+                int(bool(values.get("rewritten", False))),
+                now,
+                now,
+            ),
+        )
+
+
+def _delete_commit_edit_op(user_id: str, repo_id: str) -> None:
+    init_database(user_id)
+    with user_tool_connection_context(user_id, TOOL_ID) as conn:
+        conn.execute("DELETE FROM git_commit_edit_ops WHERE repo_id=?", (repo_id,))
 
 
 # ============================================================
@@ -500,12 +568,19 @@ def _require_repo(user: User, repo_id: str) -> dict[str, Any]:
 
 
 @contextmanager
-def _repo_lock(user_id: str, repo_id: str) -> Iterator[None]:
+def _repo_lock(user_id: str, repo_id: str, *, allow_commit_edit: bool = False) -> Iterator[None]:
     with _repo_locks_guard:
         lock = _repo_locks.setdefault(f"{user_id}:{repo_id}", threading.Lock())
     if not lock.acquire(blocking=False):
         raise ToolboxError("REPO_BUSY", "该仓库正在执行其他操作，请稍后再试", status_code=409, tool_id=TOOL_ID)
     try:
+        if not allow_commit_edit and _active_commit_edit_op(user_id, repo_id) is not None:
+            raise ToolboxError(
+                "REPO_BUSY",
+                "该仓库有进行中的历史提交修改操作，请先完成或中止后再执行其他操作",
+                status_code=409,
+                tool_id=TOOL_ID,
+            )
         yield
     finally:
         lock.release()
@@ -864,11 +939,40 @@ def _operation_payload(tr: Any, repo_path: str, status: dict[str, Any] | None = 
     }
 
 
+def _commit_edit_operation_payload(tr: Any, op: dict[str, Any]) -> dict[str, Any]:
+    status = _get_status(tr, op["worktree_dir"])
+    conflicts = [item for item in status["files"] if item["conflicted"]]
+    return {
+        "kind": "commit-edit",
+        "inProgress": True,
+        "conflicts": conflicts,
+        "conflictCount": len(conflicts),
+        "canContinue": len(conflicts) == 0,
+        "status": status,
+        "commitEdit": {
+            "branchName": op.get("branch_name", ""),
+            "selectedCommitSha": op.get("selected_commit_sha", ""),
+            "selectedCommitLabel": op.get("selected_commit_label", ""),
+            "mode": op.get("mode", ""),
+            "newBranchName": op.get("new_branch_name", ""),
+        },
+    }
+
+
+def _strip_operation(operation: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in operation.items() if key != "status"}
+
+
 def get_overview(user: User, repo_id: str) -> dict[str, Any]:
     repo = _require_repo(user, repo_id)
+    active_op = _active_commit_edit_op(user.id, repo_id)
     with _transport(user, repo["server_id"]) as tr:
         status = _get_status(tr, repo["repo_path"])
-        operation = _operation_payload(tr, repo["repo_path"], status)
+        operation = (
+            _commit_edit_operation_payload(tr, active_op)
+            if active_op
+            else _operation_payload(tr, repo["repo_path"], status)
+        )
         head_result = _run_git(
             tr,
             repo["repo_path"],
@@ -890,7 +994,7 @@ def get_overview(user: User, repo_id: str) -> dict[str, Any]:
     return {
         "repository": get_repository(user, repo_id),
         "status": status,
-        "operation": {key: value for key, value in operation.items() if key != "status"},
+        "operation": _strip_operation(operation),
         "head": head,
         "remotes": remotes,
         "rebasePlan": get_rebase_plan_state(user, repo_id),
@@ -1476,6 +1580,440 @@ def commit_files_to_branch(
                     push_error = "目标分支未设置跟踪分支"
             audit["summary"] = f"{branch} ({len(normalized_files)} files) {new_commit[:10]}" + (" +push" if push else "")
     return {"sha": new_commit, "branch": branch, "pushed": pushed, "pushError": push_error}
+
+
+def _cleanup_worktree(tr: Any, repo_path: str, work_path: str) -> None:
+    _run_git(tr, repo_path, ["worktree", "remove", "--force", "--", work_path], allow_fail=True)
+    _run_shell(tr, f"rm -rf -- {_q(work_path)}")
+    _run_git(tr, repo_path, ["worktree", "prune"], allow_fail=True)
+
+
+def _build_edit_commit(
+    tr: Any,
+    repo_path: str,
+    base_commit: str,
+    message: str,
+    files: list[dict[str, Any]],
+) -> str:
+    old_tree = _run_git(tr, repo_path, ["rev-parse", f"{base_commit}^{{tree}}"]).out.strip()
+    temp_dir = f"/tmp/{TEMP_PREFIX}{uuid.uuid4().hex}"
+    mkdir = _run_shell(tr, f"mkdir -p -- {_q(temp_dir)} && chmod 700 {_q(temp_dir)}")
+    if mkdir.code != 0:
+        raise ToolboxError("COMMIT_FAILED", "无法创建临时目录", status_code=502, tool_id=TOOL_ID)
+    index_path = posixpath.join(temp_dir, "index")
+    env = {"GIT_INDEX_FILE": index_path}
+    try:
+        _run_git(tr, repo_path, ["read-tree", base_commit], env=env)
+        for idx, item in enumerate(files):
+            rel_path = _safe_rel_path(str(item.get("path") or ""))
+            if rel_path.startswith("-"):
+                raise ToolboxError("INVALID_PATH", "文件路径不合法", status_code=400, tool_id=TOOL_ID)
+            deleted = bool(item.get("deleted", False))
+            ls_result = _run_git(tr, repo_path, ["ls-tree", "-z", base_commit, "--", rel_path], allow_fail=True)
+            entry = ls_result.out.split("\0")[0] if ls_result.code == 0 and ls_result.out else ""
+            mode = ""
+            entry_type = ""
+            if entry:
+                meta = entry.split("\t", 1)[0]
+                meta_parts = meta.split()
+                mode = meta_parts[0] if meta_parts else ""
+                entry_type = meta_parts[1] if len(meta_parts) > 1 else ""
+            if deleted:
+                if not entry:
+                    raise ToolboxError("FILE_NOT_FOUND", f"要删除的文件不存在：{rel_path}", status_code=404, tool_id=TOOL_ID)
+                if entry_type != "blob" or mode not in {"100644", "100755"}:
+                    raise ToolboxError("UNSUPPORTED_FILE_TYPE", "只支持修改或删除普通文本文件", status_code=400, tool_id=TOOL_ID)
+                _run_git(tr, repo_path, ["update-index", "--force-remove", "--", rel_path], env=env)
+                continue
+            content = item.get("content")
+            if not isinstance(content, str) or "\x00" in content:
+                raise ToolboxError("INVALID_FILE_CONTENT", "只支持修改文本文件", status_code=400, tool_id=TOOL_ID)
+            if len(content.encode("utf-8")) > MAX_FILE_SIZE:
+                raise ToolboxError("FILE_TOO_LARGE", f"文件内容超过 {MAX_FILE_SIZE // 1024} KiB 限制", status_code=400, tool_id=TOOL_ID)
+            if entry:
+                if entry_type != "blob" or mode not in {"100644", "100755"}:
+                    raise ToolboxError("UNSUPPORTED_FILE_TYPE", "只支持修改普通文本文件", status_code=400, tool_id=TOOL_ID)
+            else:
+                mode = "100644"
+            upload_path = posixpath.join(temp_dir, f"blob-{idx}")
+            tr.write_bytes(upload_path, content.encode("utf-8"), 0o600)
+            blob_result = _run_git(tr, repo_path, ["hash-object", "-w", "--no-filters", "--", upload_path])
+            blob_sha = blob_result.out.strip().splitlines()[-1]
+            _run_git(
+                tr,
+                repo_path,
+                ["update-index", "--add", "--cacheinfo", mode, blob_sha, rel_path],
+                env=env,
+            )
+        new_tree = _run_git(tr, repo_path, ["write-tree"], env=env).out.strip()
+        if new_tree == old_tree:
+            raise ToolboxError("NO_CHANGES", "没有检测到文件改动", status_code=400, tool_id=TOOL_ID)
+        commit_result = _run_git(tr, repo_path, ["commit-tree", new_tree, "-p", base_commit, "-m", message])
+        return commit_result.out.strip().splitlines()[-1]
+    finally:
+        _run_shell(tr, f"rm -rf -- {_q(temp_dir)}")
+
+
+def _apply_commit_edit_result(
+    tr: Any,
+    user: User,
+    repo: dict[str, Any],
+    *,
+    mode: str,
+    branch_ref: str,
+    branch_name: str,
+    new_branch_name: str,
+    source_tip_sha: str,
+    new_tip: str,
+    push: bool,
+    rewritten: bool,
+    confirmed_force_push: bool,
+) -> dict[str, Any]:
+    repo_path = repo["repo_path"]
+    result_branch_ref = branch_ref
+    result_branch_name = branch_name
+    created_new_branch = False
+    if mode == "new_branch":
+        new_branch = _validate_branch_name(new_branch_name)
+        new_ref = f"refs/heads/{new_branch}"
+        exists = _run_git(tr, repo_path, ["show-ref", "--verify", "--quiet", new_ref], allow_fail=True)
+        if exists.code == 0:
+            raise ToolboxError("BRANCH_ALREADY_EXISTS", f"分支「{new_branch}」已存在", status_code=409, tool_id=TOOL_ID)
+        zero_sha = "0" * 40
+        updated = _run_git(tr, repo_path, ["update-ref", new_ref, new_tip, zero_sha], allow_fail=True)
+        if updated.code != 0:
+            raise ToolboxError("BRANCH_CHANGED", "创建分支失败：分支名冲突或仓库已变化", status_code=409, tool_id=TOOL_ID)
+        result_branch_ref = new_ref
+        result_branch_name = new_branch
+        created_new_branch = True
+    else:
+        if not branch_ref:
+            raise ToolboxError("INVALID_BRANCH", "覆盖模式需要指定目标分支", status_code=400, tool_id=TOOL_ID)
+        updated = _run_git(tr, repo_path, ["update-ref", branch_ref, new_tip, source_tip_sha], allow_fail=True)
+        if updated.code != 0:
+            raise ToolboxError("BRANCH_CHANGED", "提交时目标分支已被更新，请刷新后重试", status_code=409, tool_id=TOOL_ID)
+    pushed = False
+    push_error: str | None = None
+    if push and mode == "overwrite":
+        upstream = _run_git(
+            tr,
+            repo_path,
+            ["for-each-ref", "--format=%(upstream:remotename)%1f%(upstream:remoteref)", branch_ref],
+            allow_fail=True,
+        )
+        fields = upstream.out.strip().split("\x1f") if upstream.code == 0 else []
+        if len(fields) >= 2 and fields[0] and fields[1]:
+            remote_name, remote_ref = fields[0], fields[1]
+            if rewritten and not confirmed_force_push:
+                raise ToolboxError(
+                    "FORCE_PUSH_CONFIRMATION_REQUIRED",
+                    "覆盖历史后推送需要使用 --force-with-lease 并二次确认",
+                    status_code=400,
+                    tool_id=TOOL_ID,
+                )
+            push_args = ["push"]
+            if rewritten:
+                push_args.append("--force-with-lease")
+            push_args += [remote_name, f"{branch_ref}:{remote_ref}"]
+            with _deploy_key_file(tr, user, repo["deploy_key_id"]) as key_path:
+                push_result = _run_git(
+                    tr,
+                    repo_path,
+                    push_args,
+                    timeout=NETWORK_TIMEOUT,
+                    key_path=key_path,
+                    allow_fail=True,
+                )
+            if push_result.code == 0:
+                pushed = True
+            else:
+                push_error = _sanitize((push_result.err or push_result.out).strip() or "推送到远端失败")
+        else:
+            push_error = "目标分支未设置跟踪分支"
+    return {
+        "branchRef": result_branch_ref,
+        "branchName": result_branch_name,
+        "newTip": new_tip,
+        "createdNewBranch": created_new_branch,
+        "pushed": pushed,
+        "pushError": push_error,
+    }
+
+
+def commit_edit_commit(
+    user: User,
+    repo_id: str,
+    *,
+    branch_ref: str = "",
+    selected_commit: str,
+    selected_commit_label: str = "",
+    expected_branch_tip_sha: str = "",
+    message: str,
+    files: list[dict[str, Any]],
+    mode: str = "new_branch",
+    new_branch_name: str = "",
+    push: bool = False,
+    confirmed_overwrite: bool = False,
+    confirmed_force_push: bool = False,
+) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    if mode not in {"new_branch", "overwrite"}:
+        raise ToolboxError("INVALID_MODE", "提交方式不合法", status_code=400, tool_id=TOOL_ID)
+    text = (message or "").strip()
+    if not text:
+        raise ToolboxError("INVALID_INPUT", "提交信息不能为空", status_code=400, tool_id=TOOL_ID)
+    if len(text) > 5000:
+        raise ToolboxError("INVALID_INPUT", "提交信息过长", status_code=400, tool_id=TOOL_ID)
+    if not files or len(files) > 200:
+        raise ToolboxError("INVALID_INPUT", "待提交文件数量不合法", status_code=400, tool_id=TOOL_ID)
+    branch_ref = (branch_ref or "").strip()
+    branch = ""
+    if branch_ref:
+        if not branch_ref.startswith("refs/heads/"):
+            raise ToolboxError("INVALID_BRANCH", "目标分支引用不合法", status_code=400, tool_id=TOOL_ID)
+        branch = _validate_branch_name(branch_ref[len("refs/heads/"):])
+        branch_ref = f"refs/heads/{branch}"
+    if mode == "new_branch":
+        if not new_branch_name.strip():
+            raise ToolboxError("INVALID_BRANCH", "请输入新分支名称", status_code=400, tool_id=TOOL_ID)
+        new_branch_name = _validate_branch_name(new_branch_name)
+        if not branch_ref and push:
+            raise ToolboxError("INVALID_INPUT", "新分支暂不支持自动推送", status_code=400, tool_id=TOOL_ID)
+    else:
+        if not branch_ref:
+            raise ToolboxError("INVALID_BRANCH", "覆盖模式需要指定本地分支", status_code=400, tool_id=TOOL_ID)
+        if not confirmed_overwrite:
+            raise ToolboxError("CONFIRMATION_REQUIRED", "覆盖原分支需要二次确认", status_code=400, tool_id=TOOL_ID)
+        if push and not branch_ref:
+            raise ToolboxError("INVALID_BRANCH", "覆盖模式需要指定分支", status_code=400, tool_id=TOOL_ID)
+    selected_ref = _validate_ref((selected_commit or "").strip(), field="selectedCommit")
+    label = (selected_commit_label or "").strip()[:200] or selected_ref[:20]
+    audit_operation = "commit-edit"
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, audit_operation) as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            if branch_ref:
+                status = _get_status(tr, repo["repo_path"])
+                if mode == "overwrite" and not status["detached"] and status["branch"] == branch:
+                    raise ToolboxError(
+                        "CURRENT_BRANCH_EDIT",
+                        "当前工作区检出的分支不能直接覆盖，请先切换到其他分支或选择创建新分支",
+                        status_code=400,
+                        tool_id=TOOL_ID,
+                    )
+                tip_result = _run_git(tr, repo["repo_path"], ["rev-parse", f"refs/heads/{branch}"], allow_fail=True)
+                if tip_result.code != 0:
+                    raise ToolboxError("BRANCH_NOT_FOUND", f"分支「{branch}」不存在", status_code=404, tool_id=TOOL_ID)
+                tip_sha = tip_result.out.strip()
+                expected = (expected_branch_tip_sha or "").strip()
+                if not expected or not (tip_sha.startswith(expected) or expected.startswith(tip_sha)):
+                    raise ToolboxError("BRANCH_CHANGED", "目标分支的最新提交已发生变化，请刷新后重新编辑", status_code=409, tool_id=TOOL_ID)
+                commit_result = _run_git(tr, repo["repo_path"], ["rev-parse", "--verify", f"{selected_ref}^{{commit}}"], allow_fail=True)
+                if commit_result.code != 0:
+                    raise ToolboxError("INVALID_REF", "选中的提交不存在", status_code=400, tool_id=TOOL_ID)
+                selected_sha = commit_result.out.strip()
+                ancestor = _run_git(tr, repo["repo_path"], ["merge-base", "--is-ancestor", selected_sha, tip_sha], allow_fail=True)
+                if ancestor.code != 0:
+                    raise ToolboxError("COMMIT_NOT_ON_BRANCH", "选中的提交不属于目标本地分支历史", status_code=400, tool_id=TOOL_ID)
+                rewritten = selected_sha != tip_sha
+                if mode == "overwrite" and push and rewritten and not confirmed_force_push:
+                    raise ToolboxError(
+                        "FORCE_PUSH_CONFIRMATION_REQUIRED",
+                        "覆盖历史后推送需要使用 --force-with-lease 并二次确认",
+                        status_code=400,
+                        tool_id=TOOL_ID,
+                    )
+                if mode == "new_branch":
+                    new_ref_check = f"refs/heads/{_validate_branch_name(new_branch_name)}"
+                    exists = _run_git(tr, repo["repo_path"], ["show-ref", "--verify", "--quiet", new_ref_check], allow_fail=True)
+                    if exists.code == 0:
+                        raise ToolboxError("BRANCH_ALREADY_EXISTS", f"分支「{new_branch_name}」已存在", status_code=409, tool_id=TOOL_ID)
+                edit_commit = _build_edit_commit(tr, repo["repo_path"], selected_sha, text, files)
+                if not rewritten:
+                    result = _apply_commit_edit_result(
+                        tr,
+                        user,
+                        repo,
+                        mode=mode,
+                        branch_ref=branch_ref,
+                        branch_name=branch,
+                        new_branch_name=new_branch_name,
+                        source_tip_sha=tip_sha,
+                        new_tip=edit_commit,
+                        push=push and mode == "overwrite",
+                        rewritten=False,
+                        confirmed_force_push=confirmed_force_push,
+                    )
+                    audit["summary"] = f"{result['branchName']} edit commit {edit_commit[:10]}"
+                    return {"status": "completed", "mode": mode, **result}
+                worktree_dir = f"/tmp/{TEMP_PREFIX}wt_{uuid.uuid4().hex}"
+                add_result = _run_git(
+                    tr,
+                    repo["repo_path"],
+                    ["worktree", "add", "--detach", "--", worktree_dir, tip_sha],
+                    allow_fail=True,
+                )
+                if add_result.code != 0:
+                    raise _git_error(add_result)
+                rebase_result = _run_git(
+                    tr,
+                    worktree_dir,
+                    ["rebase", "--onto", edit_commit, selected_sha],
+                    timeout=NETWORK_TIMEOUT,
+                    env={"GIT_EDITOR": "true", "GIT_SEQUENCE_EDITOR": "true"},
+                    allow_fail=True,
+                )
+                rebase_kind = _operation_kind(tr, worktree_dir)
+                if rebase_kind == "rebase":
+                    op_values = {
+                        "branch_ref": branch_ref,
+                        "branch_name": branch,
+                        "source_tip_sha": tip_sha,
+                        "selected_commit_sha": selected_sha,
+                        "selected_commit_label": label,
+                        "new_commit_sha": edit_commit,
+                        "mode": mode,
+                        "new_branch_name": new_branch_name,
+                        "worktree_dir": worktree_dir,
+                        "push": push and mode == "overwrite",
+                        "force_push_confirmed": confirmed_force_push,
+                        "rewritten": True,
+                    }
+                    _save_commit_edit_op(user.id, repo_id, op_values)
+                    operation = _commit_edit_operation_payload(tr, op_values)
+                    audit["summary"] = f"{branch} paused replay after {selected_sha[:10]}"
+                    return {
+                        "status": "paused",
+                        "mode": mode,
+                        "operation": _strip_operation(operation),
+                        "newCommitSha": edit_commit,
+                    }
+                if rebase_result.code != 0:
+                    _cleanup_worktree(tr, repo["repo_path"], worktree_dir)
+                    raise _git_error(rebase_result)
+                new_tip = _run_git(tr, worktree_dir, ["rev-parse", "HEAD"]).out.strip()
+                _cleanup_worktree(tr, repo["repo_path"], worktree_dir)
+                result = _apply_commit_edit_result(
+                    tr,
+                    user,
+                    repo,
+                    mode=mode,
+                    branch_ref=branch_ref,
+                    branch_name=branch,
+                    new_branch_name=new_branch_name,
+                    source_tip_sha=tip_sha,
+                    new_tip=new_tip,
+                    push=push and mode == "overwrite",
+                    rewritten=True,
+                    confirmed_force_push=confirmed_force_push,
+                )
+                audit["summary"] = f"{result['branchName']} replayed after {selected_sha[:10]} -> {new_tip[:10]}"
+                return {"status": "completed", "mode": mode, **result}
+            # Tag or standalone commit: create a new branch from the edited commit only.
+            if push:
+                raise ToolboxError("INVALID_INPUT", "新分支暂不支持自动推送", status_code=400, tool_id=TOOL_ID)
+            commit_result = _run_git(tr, repo["repo_path"], ["rev-parse", "--verify", f"{selected_ref}^{{commit}}"], allow_fail=True)
+            if commit_result.code != 0:
+                raise ToolboxError("INVALID_REF", "选中的提交不存在", status_code=400, tool_id=TOOL_ID)
+            selected_sha = commit_result.out.strip()
+            edit_commit = _build_edit_commit(tr, repo["repo_path"], selected_sha, text, files)
+            result = _apply_commit_edit_result(
+                tr,
+                user,
+                repo,
+                mode="new_branch",
+                branch_ref="",
+                branch_name="",
+                new_branch_name=new_branch_name,
+                source_tip_sha="",
+                new_tip=edit_commit,
+                push=False,
+                rewritten=False,
+                confirmed_force_push=False,
+            )
+            audit["summary"] = f"{result['branchName']} from {selected_sha[:10]} -> {edit_commit[:10]}"
+            return {"status": "completed", "mode": "new_branch", **result}
+
+
+def _continue_commit_edit(
+    user: User,
+    repo: dict[str, Any],
+    op: dict[str, Any],
+    action: str,
+) -> dict[str, Any]:
+    repo_id = repo["id"]
+    repo_path = repo["repo_path"]
+    work_path = op["worktree_dir"]
+    with _repo_lock(user.id, repo_id, allow_commit_edit=True), _audited(user, repo_id, f"commit-edit-{action}") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            if action == "abort":
+                _run_git(tr, work_path, ["rebase", "--abort"], allow_fail=True)
+                _cleanup_worktree(tr, repo_path, work_path)
+                _delete_commit_edit_op(user.id, repo_id)
+                operation = _operation_payload(tr, repo_path)
+                audit["summary"] = f"abort {op.get('branch_name', '')}"
+                return {
+                    "status": "done",
+                    "operation": _strip_operation(operation),
+                    "rebasePlan": get_rebase_plan_state(user, repo_id),
+                    "output": "已中止历史提交修改。",
+                }
+            if action == "continue":
+                pre_status = _get_status(tr, work_path)
+                if any(item["conflicted"] for item in pre_status["files"]):
+                    raise ToolboxError("GIT_CONFLICT", "仍有未解决的冲突文件，请全部标记为已解决后再继续", status_code=400, tool_id=TOOL_ID)
+                args = ["rebase", "--continue"]
+            else:
+                args = ["rebase", "--skip"]
+            result = _run_git(
+                tr,
+                work_path,
+                args,
+                timeout=NETWORK_TIMEOUT,
+                env={"GIT_EDITOR": "true", "GIT_SEQUENCE_EDITOR": "true"},
+                allow_fail=True,
+            )
+            kind = _operation_kind(tr, work_path)
+            if kind == "rebase":
+                operation = _commit_edit_operation_payload(tr, op)
+                audit["summary"] = f"paused {op.get('branch_name', '')}"
+                return {
+                    "status": "paused",
+                    "operation": _strip_operation(operation),
+                    "rebasePlan": get_rebase_plan_state(user, repo_id),
+                    "output": (result.out or result.err).strip()[:1000],
+                }
+            if result.code != 0:
+                raise _git_error(result)
+            new_tip = _run_git(tr, work_path, ["rev-parse", "HEAD"]).out.strip()
+            _cleanup_worktree(tr, repo_path, work_path)
+            try:
+                result_data = _apply_commit_edit_result(
+                    tr,
+                    user,
+                    repo,
+                    mode=op["mode"],
+                    branch_ref=op["branch_ref"],
+                    branch_name=op["branch_name"],
+                    new_branch_name=op["new_branch_name"],
+                    source_tip_sha=op["source_tip_sha"],
+                    new_tip=new_tip,
+                    push=bool(op["push"]),
+                    rewritten=bool(op["rewritten"]),
+                    confirmed_force_push=bool(op["force_push_confirmed"]),
+                )
+            except Exception:
+                _delete_commit_edit_op(user.id, repo_id)
+                raise
+            _delete_commit_edit_op(user.id, repo_id)
+            operation = _operation_payload(tr, repo_path)
+            audit["summary"] = f"{result_data['branchName']} -> {new_tip[:10]}"
+            return {
+                "status": "done",
+                "operation": _strip_operation(operation),
+                "result": result_data,
+                "rebasePlan": get_rebase_plan_state(user, repo_id),
+                "output": (result.out or result.err).strip()[:1000],
+            }
 
 
 def reset_repo(user: User, repo_id: str, *, ref: str, mode: str, confirmed: bool) -> dict[str, Any]:
@@ -2206,15 +2744,23 @@ def start_interactive_rebase(
 
 def get_operation_state(user: User, repo_id: str) -> dict[str, Any]:
     repo = _require_repo(user, repo_id)
+    active_op = _active_commit_edit_op(user.id, repo_id)
     with _transport(user, repo["server_id"]) as tr:
-        operation = _operation_payload(tr, repo["repo_path"])
-    return {**{key: value for key, value in operation.items() if key != "status"}, "rebasePlan": get_rebase_plan_state(user, repo_id)}
+        operation = (
+            _commit_edit_operation_payload(tr, active_op)
+            if active_op
+            else _operation_payload(tr, repo["repo_path"])
+        )
+    return {**_strip_operation(operation), "rebasePlan": get_rebase_plan_state(user, repo_id)}
 
 
 def continue_operation(user: User, repo_id: str, action: str) -> dict[str, Any]:
     if action not in {"continue", "skip", "abort"}:
         raise ToolboxError("INVALID_ACTION", "不支持的操作", status_code=400, tool_id=TOOL_ID)
     repo = _require_repo(user, repo_id)
+    active_op = _active_commit_edit_op(user.id, repo_id)
+    if active_op is not None:
+        return _continue_commit_edit(user, repo, active_op, action)
     with _repo_lock(user.id, repo_id), _audited(user, repo_id, f"operation-{action}") as audit:
         with _transport(user, repo["server_id"]) as tr:
             kind = _operation_kind(tr, repo["repo_path"])
@@ -2271,12 +2817,14 @@ def continue_operation(user: User, repo_id: str, action: str) -> dict[str, Any]:
 def get_conflict_file(user: User, repo_id: str, path: str) -> dict[str, Any]:
     repo = _require_repo(user, repo_id)
     rel_path = _safe_rel_path(path)
+    active_op = _active_commit_edit_op(user.id, repo_id)
+    work_path = active_op["worktree_dir"] if active_op else repo["repo_path"]
     with _transport(user, repo["server_id"]) as tr:
-        status = _get_status(tr, repo["repo_path"])
+        status = _get_status(tr, work_path)
         conflicted = any(item["path"] == rel_path and item["conflicted"] for item in status["files"])
         if not conflicted:
             raise ToolboxError("NOT_CONFLICTED", "该文件当前不是冲突文件", status_code=400, tool_id=TOOL_ID)
-        data = _read_remote_file(tr, _remote_path(repo["repo_path"], rel_path))
+        data = _read_remote_file(tr, _remote_path(work_path, rel_path))
         content = data.decode("utf-8", errors="replace")
         binary = b"\x00" in data[:8192]
     return {"path": rel_path, "content": "" if binary else content, "binary": binary}
@@ -2287,25 +2835,27 @@ def resolve_conflict(user: User, repo_id: str, path: str, *, strategy: str, cont
     rel_path = _safe_rel_path(path)
     if strategy not in {"ours", "theirs", "both", "manual"}:
         raise ToolboxError("INVALID_STRATEGY", "冲突解决策略不合法", status_code=400, tool_id=TOOL_ID)
-    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "resolve-conflict") as audit:
+    active_op = _active_commit_edit_op(user.id, repo_id)
+    work_path = active_op["worktree_dir"] if active_op else repo["repo_path"]
+    with _repo_lock(user.id, repo_id, allow_commit_edit=True), _audited(user, repo_id, "resolve-conflict") as audit:
         with _transport(user, repo["server_id"]) as tr:
-            status = _get_status(tr, repo["repo_path"])
+            status = _get_status(tr, work_path)
             if not any(item["path"] == rel_path and item["conflicted"] for item in status["files"]):
                 raise ToolboxError("NOT_CONFLICTED", "该文件当前不是冲突文件", status_code=400, tool_id=TOOL_ID)
             if strategy in {"ours", "theirs"}:
-                _run_git(tr, repo["repo_path"], ["checkout", f"--{strategy}", "--", rel_path])
-                _run_git(tr, repo["repo_path"], ["add", "--", rel_path])
+                _run_git(tr, work_path, ["checkout", f"--{strategy}", "--", rel_path])
+                _run_git(tr, work_path, ["add", "--", rel_path])
             elif strategy == "both":
-                ours = _run_git(tr, repo["repo_path"], ["show", f":2:{rel_path}"], allow_fail=True)
-                theirs = _run_git(tr, repo["repo_path"], ["show", f":3:{rel_path}"], allow_fail=True)
+                ours = _run_git(tr, work_path, ["show", f":2:{rel_path}"], allow_fail=True)
+                theirs = _run_git(tr, work_path, ["show", f":3:{rel_path}"], allow_fail=True)
                 if ours.code != 0 or theirs.code != 0:
                     raise ToolboxError("BOTH_UNSUPPORTED", "无法读取双方内容，请使用手动编辑解决冲突", status_code=400, tool_id=TOOL_ID)
                 combined = ours.out
                 if combined and not combined.endswith("\n"):
                     combined += "\n"
                 combined += theirs.out
-                _write_remote_file(tr, _remote_path(repo["repo_path"], rel_path), combined)
-                _run_git(tr, repo["repo_path"], ["add", "--", rel_path])
+                _write_remote_file(tr, _remote_path(work_path, rel_path), combined)
+                _run_git(tr, work_path, ["add", "--", rel_path])
             else:
                 if "\x00" in content:
                     raise ToolboxError("INVALID_FILE_CONTENT", "手动解决内容不能包含二进制数据", status_code=400, tool_id=TOOL_ID)
@@ -2313,12 +2863,16 @@ def resolve_conflict(user: User, repo_id: str, path: str, *, strategy: str, cont
                     raise ToolboxError("FILE_TOO_LARGE", "内容超过大小限制", status_code=400, tool_id=TOOL_ID)
                 if "<<<<<<<" in content and ">>>>>>>" in content and "=======" in content:
                     raise ToolboxError("UNRESOLVED_CONFLICT_MARKERS", "内容中仍包含冲突标记，请清理后再保存", status_code=400, tool_id=TOOL_ID)
-                _write_remote_file(tr, _remote_path(repo["repo_path"], rel_path), content)
-                _run_git(tr, repo["repo_path"], ["add", "--", rel_path])
-            operation = _operation_payload(tr, repo["repo_path"])
+                _write_remote_file(tr, _remote_path(work_path, rel_path), content)
+                _run_git(tr, work_path, ["add", "--", rel_path])
+            operation = (
+                _commit_edit_operation_payload(tr, active_op)
+                if active_op
+                else _operation_payload(tr, repo["repo_path"])
+            )
             audit["summary"] = f"{rel_path} ({strategy})"
     return {
-        "operation": {key: value for key, value in operation.items() if key != "status"},
+        "operation": _strip_operation(operation),
         "status": operation["status"],
         "rebasePlan": get_rebase_plan_state(user, repo_id),
     }

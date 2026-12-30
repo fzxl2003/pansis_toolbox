@@ -534,6 +534,236 @@ def test_commit_files_to_other_branch_without_switching(tmp_path: Path) -> None:
     assert exc.value.code == "CURRENT_BRANCH_EDIT"
 
 
+def test_commit_edit_historical_replay_new_branch_and_overwrite(tmp_path: Path) -> None:
+    path = make_repo(tmp_path / "repo")
+    server = create_server(USER_A)
+    repo = register(USER_A, server, path)
+    repo_id = repo["id"]
+
+    _git(path, "switch", "-c", "feature/history")
+    (path / "a.txt").write_text("a1\n", encoding="utf-8")
+    (path / "b.txt").write_text("b1\n", encoding="utf-8")
+    (path / "e.txt").write_text("e1\n", encoding="utf-8")
+    _git(path, "add", ".")
+    _git(path, "commit", "-m", "feature c1")
+    c1 = _git(path, "rev-parse", "HEAD")
+    (path / "a.txt").write_text("a2\n", encoding="utf-8")
+    _git(path, "add", "a.txt")
+    _git(path, "commit", "-m", "feature c2")
+    (path / "c.txt").write_text("c3\n", encoding="utf-8")
+    _git(path, "add", "c.txt")
+    _git(path, "commit", "-m", "feature c3")
+    original_tip = _git(path, "rev-parse", "HEAD")
+    _git(path, "switch", "main")
+    main_before = _git(path, "rev-parse", "main")
+    branches = service.list_branches(USER_A, repo_id)
+    feature = next(item for item in branches if item["name"] == "feature/history")
+
+    created = service.commit_edit_commit(
+        USER_A,
+        repo_id,
+        branch_ref=feature["fullRef"],
+        selected_commit=c1,
+        selected_commit_label="提交 · c1",
+        expected_branch_tip_sha=feature["fullSha"],
+        message="insert edit commit",
+        files=[
+            {"path": "b.txt", "content": "b1-edited\n"},
+            {"path": "d.txt", "content": "new d\n"},
+            {"path": "e.txt", "deleted": True},
+        ],
+        mode="new_branch",
+        new_branch_name="feature/history-edited",
+    )
+    assert created["status"] == "completed"
+    assert created["createdNewBranch"] is True
+    assert created["branchName"] == "feature/history-edited"
+    new_tip = created["newTip"]
+    assert _git(path, "rev-parse", "refs/heads/feature/history") == original_tip
+    assert _git(path, "rev-parse", "refs/heads/feature/history-edited") == new_tip
+    subjects = _git(path, "log", "--format=%s", "--reverse", "main..feature/history-edited").splitlines()
+    assert subjects == ["feature c1", "insert edit commit", "feature c2", "feature c3"]
+    assert _git(path, "show", f"{new_tip}:b.txt") == "b1-edited"
+    assert _git(path, "show", f"{new_tip}:a.txt") == "a2"
+    assert _git(path, "show", f"{new_tip}:d.txt") == "new d"
+    assert "e.txt" not in _git(path, "ls-tree", "-r", "--name-only", new_tip).splitlines()
+    edit_commit_sha = _git(path, "rev-parse", f"{new_tip}~2")
+    assert _git(path, "rev-parse", f"{edit_commit_sha}^") == c1
+    assert _git(path, "log", "-1", "--format=%s", edit_commit_sha) == "insert edit commit"
+    assert _git(path, "rev-parse", "main") == main_before
+
+    # Overwrite the original branch with another historical edit.
+    overwritten = service.commit_edit_commit(
+        USER_A,
+        repo_id,
+        branch_ref=feature["fullRef"],
+        selected_commit=c1,
+        expected_branch_tip_sha=original_tip,
+        message="overwrite edit",
+        files=[{"path": "b.txt", "content": "b1-overwrite\n"}],
+        mode="overwrite",
+        confirmed_overwrite=True,
+    )
+    assert overwritten["status"] == "completed"
+    assert overwritten["createdNewBranch"] is False
+    assert _git(path, "rev-parse", "refs/heads/feature/history") == overwritten["newTip"]
+    assert "overwrite edit" in _git(path, "log", "--format=%s", "feature/history").splitlines()
+    assert _git(path, "show", "feature/history:b.txt") == "b1-overwrite"
+    assert _git(path, "rev-parse", "main") == main_before
+
+    # Tag / standalone commit edit creates a new branch with the edit commit after the tag commit.
+    _git(path, "tag", "v1.0.0", c1)
+    tag_edit = service.commit_edit_commit(
+        USER_A,
+        repo_id,
+        selected_commit="refs/tags/v1.0.0",
+        message="tag branch edit",
+        files=[{"path": "a.txt", "content": "tag edited\n"}],
+        mode="new_branch",
+        new_branch_name="from-tag",
+    )
+    assert tag_edit["status"] == "completed"
+    assert tag_edit["branchName"] == "from-tag"
+    assert _git(path, "rev-parse", "from-tag^") == c1
+    assert _git(path, "show", "from-tag:a.txt") == "tag edited"
+
+
+def test_commit_edit_conflict_continue_and_abort(tmp_path: Path) -> None:
+    path = make_repo(tmp_path / "repo")
+    server = create_server(USER_A)
+    repo = register(USER_A, server, path)
+    repo_id = repo["id"]
+
+    _git(path, "switch", "-c", "feature/conflicts")
+    (path / "README.md").write_text("line one\n", encoding="utf-8")
+    _git(path, "add", "README.md")
+    _git(path, "commit", "-m", "conflict c1")
+    c1 = _git(path, "rev-parse", "HEAD")
+    (path / "README.md").write_text("line two\n", encoding="utf-8")
+    _git(path, "add", "README.md")
+    _git(path, "commit", "-m", "conflict c2")
+    (path / "extra.txt").write_text("extra\n", encoding="utf-8")
+    _git(path, "add", "extra.txt")
+    _git(path, "commit", "-m", "conflict c3")
+    original_tip = _git(path, "rev-parse", "HEAD")
+    _git(path, "switch", "main")
+    branches = service.list_branches(USER_A, repo_id)
+    feature = next(item for item in branches if item["name"] == "feature/conflicts")
+
+    paused = service.commit_edit_commit(
+        USER_A,
+        repo_id,
+        branch_ref=feature["fullRef"],
+        selected_commit=c1,
+        expected_branch_tip_sha=feature["fullSha"],
+        message="edit before conflict",
+        files=[{"path": "README.md", "content": "edited line\n"}],
+        mode="new_branch",
+        new_branch_name="feature/conflicts-resolved",
+    )
+    assert paused["status"] == "paused"
+    operation = service.get_operation_state(USER_A, repo_id)
+    assert operation["kind"] == "commit-edit"
+    assert any(item["path"] == "README.md" for item in operation["conflicts"])
+    assert _git(path, "rev-parse", "refs/heads/feature/conflicts") == original_tip
+
+    conflict = service.get_conflict_file(USER_A, repo_id, "README.md")
+    assert "<<<<<<<" in conflict["content"]
+    resolved = service.resolve_conflict(USER_A, repo_id, "README.md", strategy="manual", content="resolved line\n")
+    assert resolved["operation"]["conflictCount"] == 0
+    done = service.continue_operation(USER_A, repo_id, "continue")
+    assert done["status"] == "done"
+    assert done["result"]["branchName"] == "feature/conflicts-resolved"
+    assert service.get_operation_state(USER_A, repo_id)["kind"] == "none"
+    assert _git(path, "rev-parse", "refs/heads/feature/conflicts") == original_tip
+    assert _git(path, "show", "feature/conflicts-resolved:README.md") == "resolved line"
+    subjects = _git(path, "log", "--format=%s", "--reverse", "main..feature/conflicts-resolved").splitlines()
+    assert subjects == ["conflict c1", "edit before conflict", "conflict c2", "conflict c3"]
+
+    # Starting a new edit while a paused operation exists is blocked; abort cleans up.
+    paused_again = service.commit_edit_commit(
+        USER_A,
+        repo_id,
+        branch_ref=feature["fullRef"],
+        selected_commit=c1,
+        expected_branch_tip_sha=original_tip,
+        message="abort me",
+        files=[{"path": "README.md", "content": "aborted edit\n"}],
+        mode="overwrite",
+        confirmed_overwrite=True,
+    )
+    assert paused_again["status"] == "paused"
+    with pytest.raises(ToolboxError) as exc:
+        service.create_branch(USER_A, repo_id, name="blocked/while-paused")
+    assert exc.value.code == "REPO_BUSY"
+    aborted = service.continue_operation(USER_A, repo_id, "abort")
+    assert aborted["status"] == "done"
+    assert service.get_operation_state(USER_A, repo_id)["kind"] == "none"
+    assert _git(path, "rev-parse", "refs/heads/feature/conflicts") == original_tip
+
+
+def test_commit_edit_overwrite_force_push_with_lease(tmp_path: Path) -> None:
+    server = create_server(USER_A)
+    key_id = github_key_service.create_key("push-key", USER_A)["id"]
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    source = make_repo(tmp_path / "source")
+    _git(source, "remote", "add", "origin", str(remote))
+    _git(source, "push", "-u", "origin", "main")
+    clone_path = tmp_path / "cloned"
+    repo = service.clone_repository(
+        USER_A,
+        server_id=server,
+        repo_path=str(clone_path),
+        remote_url=str(remote),
+        deploy_key_id=key_id,
+        name="clone-force",
+    )
+    repo_id = repo["id"]
+    created = service.create_branch(
+        USER_A,
+        repo_id,
+        name="feature/push-track",
+        from_ref="main",
+        checkout=True,
+        create_remote_branch=True,
+        remote="origin",
+        remote_branch="feature/push-track",
+    )
+    assert created["remotePushed"] is True
+    (clone_path / "edit.txt").write_text("before\n", encoding="utf-8")
+    _git(clone_path, "add", "edit.txt")
+    _git(clone_path, "commit", "-m", "c1")
+    c1 = _git(clone_path, "rev-parse", "HEAD")
+    (clone_path / "later.txt").write_text("later\n", encoding="utf-8")
+    _git(clone_path, "add", "later.txt")
+    _git(clone_path, "commit", "-m", "c2")
+    service.push_remote(USER_A, repo_id, remote="origin", branch="feature/push-track")
+    service.fetch_remote(USER_A, repo_id, "origin", "feature/push-track")
+    _git(clone_path, "switch", "main")
+    branches = service.list_branches(USER_A, repo_id)
+    feature = next(item for item in branches if item["name"] == "feature/push-track")
+
+    result = service.commit_edit_commit(
+        USER_A,
+        repo_id,
+        branch_ref=feature["fullRef"],
+        selected_commit=c1,
+        expected_branch_tip_sha=feature["fullSha"],
+        message="force edit c1",
+        files=[{"path": "edit.txt", "content": "after\n"}],
+        mode="overwrite",
+        push=True,
+        confirmed_overwrite=True,
+        confirmed_force_push=True,
+    )
+    assert result["status"] == "completed"
+    assert result["pushed"] is True
+    assert result["pushError"] is None
+    assert _git(remote, "rev-parse", "refs/heads/feature/push-track") == result["newTip"]
+    assert _git(clone_path, "show", "refs/heads/feature/push-track:edit.txt") == "after"
+
+
 def test_clone_push_fetch_pull_and_deploy_key_cleanup(tmp_path: Path) -> None:
     server = create_server(USER_A)
     key_id = github_key_service.create_key("deploy", USER_A)["id"]

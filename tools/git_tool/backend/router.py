@@ -134,6 +134,26 @@ class BranchCommitPayload(BaseModel):
     push: bool = False
 
 
+class CommitEditFilePayload(BaseModel):
+    path: str = Field(min_length=1, max_length=1000)
+    content: str | None = Field(default=None, max_length=service.MAX_FILE_SIZE)
+    deleted: bool = False
+
+
+class CommitEditPayload(BaseModel):
+    branchRef: str = Field(default="", max_length=300)
+    selectedCommit: str = Field(min_length=1, max_length=300)
+    selectedCommitLabel: str = Field(default="", max_length=200)
+    expectedBranchTipSha: str = Field(default="", max_length=40)
+    message: str = Field(min_length=1, max_length=5000)
+    files: list[CommitEditFilePayload] = Field(min_length=1, max_length=200)
+    mode: Literal["new_branch", "overwrite"] = "new_branch"
+    newBranchName: str = Field(default="", max_length=200)
+    push: bool = False
+    confirmedOverwrite: bool = False
+    confirmedForcePush: bool = False
+
+
 class CherryPickPayload(BaseModel):
     commits: list[str] = Field(min_length=1, max_length=100)
 
@@ -541,6 +561,29 @@ def commit_files_to_branch(request: Request, repo_id: str, payload: BranchCommit
         message=payload.message,
         files=[item.model_dump() for item in payload.files],
         push=payload.push,
+    )
+
+
+@router.post("/repositories/{repo_id}/commit-edit", status_code=201)
+def commit_edit(request: Request, repo_id: str, payload: CommitEditPayload) -> dict[str, Any]:
+    user = require_user(request)
+    return service.commit_edit_commit(
+        user,
+        repo_id,
+        branch_ref=payload.branchRef,
+        selected_commit=payload.selectedCommit,
+        selected_commit_label=payload.selectedCommitLabel,
+        expected_branch_tip_sha=payload.expectedBranchTipSha,
+        message=payload.message,
+        files=[
+            {"path": item.path, "content": item.content, "deleted": item.deleted}
+            for item in payload.files
+        ],
+        mode=payload.mode,
+        new_branch_name=payload.newBranchName,
+        push=payload.push,
+        confirmed_overwrite=payload.confirmedOverwrite,
+        confirmed_force_push=payload.confirmedForcePush,
     )
 
 

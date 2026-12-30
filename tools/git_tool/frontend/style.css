@@ -716,3 +716,19 @@ textarea.gt-input { resize: vertical; line-height: 1.5; }
 .gt-commit-draft-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 6px; border-radius: 6px; background: #fff; }
 .gt-commit-draft-row code { min-width: 0; overflow: hidden; color: #334155; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 640px) { .gt-commit-target { grid-template-columns: 1fr; } }
+
+/* Commit-edit drafts, mode picker, tree drafts */
+.gt-tree-drafts { max-height: 190px; overflow: auto; padding: 6px; border-top: 1px solid #e2e8f0; background: #fffdf5; }
+.gt-tree-drafts-head { padding: 2px 6px 6px; color: #92400e; font-size: 11px; font-weight: 650; }
+.gt-tree-draft.is-delete { background: #fee2e2; color: #991b1b; }
+.gt-tree-draft.is-new { background: #dcfce7; color: #166534; }
+.gt-edit-mode { display: flex; align-items: flex-start; gap: 8px; padding: 9px 10px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; cursor: pointer; }
+.gt-edit-mode input { margin-top: 3px; accent-color: #4f46e5; }
+.gt-edit-mode > span { display: grid; gap: 2px; min-width: 0; }
+.gt-edit-mode strong { color: #334155; font-size: 12px; font-weight: 600; }
+.gt-edit-mode small { color: #64748b; font-size: 11px; line-height: 1.45; }
+.gt-edit-mode.is-active { border-color: #818cf8; background: #eef2ff; }
+.gt-edit-mode.is-danger.is-active { border-color: #fca5a5; background: #fef2f2; }
+.gt-edit-mode.is-danger.is-active strong { color: #991b1b; }
+.gt-edit-mode.is-disabled { opacity: .55; cursor: not-allowed; }
+.gt-edit-modes { display: grid; gap: 6px; }

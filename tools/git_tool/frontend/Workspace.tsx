@@ -157,7 +157,7 @@ export function RepoWorkspace({
         <div className="gt-operation-banner" role="status">
           <span className="gt-operation-icon"><AlertTriangle size={17} /></span>
           <div>
-            <strong>{operation.kind} 进行中</strong>
+            <strong>{operation.kind === 'commit-edit' ? '历史提交修改重放中' : `${operation.kind} 进行中`}</strong>
             <small>
               {operation.conflictCount > 0
                 ? `还有 ${operation.conflictCount} 个冲突文件需要解决`
@@ -233,7 +233,12 @@ export function RepoWorkspace({
           />
         )}
         {tab === 'files' && (
-          <FilesTab repoId={repo.id} onRefresh={loadOverview} notify={notify} />
+          <FilesTab
+            repoId={repo.id}
+            onRefresh={loadOverview}
+            onOpenConflicts={() => setConflictsOpen(true)}
+            notify={notify}
+          />
         )}
       </div>
 

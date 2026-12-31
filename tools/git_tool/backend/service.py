@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import difflib
 import json
 import posixpath
 import re
@@ -39,6 +40,7 @@ MAX_OUTPUT = 2 * 1024 * 1024
 MAX_FILE_SIZE = 512 * 1024
 MAX_DIFF_SIZE = 512 * 1024
 MAX_REBASE_COMMITS = 200
+MAX_CHERRY_PICK_COMMITS = 100
 TEMP_PREFIX = "pansis_git_tool_"
 
 CONFLICT_STATUSES = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
@@ -53,7 +55,7 @@ register_tool_categories(
     [
         DataCategory(
             "config",
-            ["git_repositories", "git_rebase_plans", "git_ui_prefs", "git_terminal_commands"],
+            ["git_repositories", "git_rebase_plans", "git_ui_prefs", "git_terminal_commands", "git_cherry_pick_ops"],
             None,
             "Git 仓库注册与配置",
         ),
@@ -137,8 +139,49 @@ def init_database(user_id: str) -> None:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS git_cherry_pick_ops (
+                repo_id TEXT PRIMARY KEY,
+                target_branch_ref TEXT NOT NULL DEFAULT '',
+                target_branch_name TEXT NOT NULL DEFAULT '',
+                anchor_sha TEXT NOT NULL,
+                anchor_label TEXT NOT NULL DEFAULT '',
+                expected_tip_sha TEXT NOT NULL DEFAULT '',
+                commits_json TEXT NOT NULL,
+                pending_json TEXT NOT NULL,
+                descendant_count INTEGER NOT NULL DEFAULT 0,
+                squash INTEGER NOT NULL DEFAULT 0,
+                squash_message TEXT NOT NULL DEFAULT '',
+                keep_descendants INTEGER NOT NULL DEFAULT 0,
+                phase TEXT NOT NULL DEFAULT 'pick',
+                current_index INTEGER NOT NULL DEFAULT 0,
+                base_sha TEXT NOT NULL DEFAULT '',
+                worktree_dir TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'new_branch',
+                new_branch_name TEXT NOT NULL DEFAULT '',
+                push INTEGER NOT NULL DEFAULT 0,
+                force_push_confirmed INTEGER NOT NULL DEFAULT 0,
+                rewritten INTEGER NOT NULL DEFAULT 0,
+                resolved_files_json TEXT NOT NULL DEFAULT '[]',
+                resolved_history_json TEXT NOT NULL DEFAULT '{}',
+                resolved_file_meta_json TEXT NOT NULL DEFAULT '{}',
+                resolved_history_meta_json TEXT NOT NULL DEFAULT '{}',
+                conflict_restore_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
+        cp_columns = {row["name"] for row in conn.execute("PRAGMA table_info(git_cherry_pick_ops)").fetchall()}
+        if "resolved_files_json" not in cp_columns:
+            conn.execute("ALTER TABLE git_cherry_pick_ops ADD COLUMN resolved_files_json TEXT NOT NULL DEFAULT '[]'")
+        if "resolved_history_json" not in cp_columns:
+            conn.execute("ALTER TABLE git_cherry_pick_ops ADD COLUMN resolved_history_json TEXT NOT NULL DEFAULT '{}'")
+        if "resolved_file_meta_json" not in cp_columns:
+            conn.execute("ALTER TABLE git_cherry_pick_ops ADD COLUMN resolved_file_meta_json TEXT NOT NULL DEFAULT '{}'")
+        if "resolved_history_meta_json" not in cp_columns:
+            conn.execute("ALTER TABLE git_cherry_pick_ops ADD COLUMN resolved_history_meta_json TEXT NOT NULL DEFAULT '{}'")
+        if "conflict_restore_json" not in cp_columns:
+            conn.execute("ALTER TABLE git_cherry_pick_ops ADD COLUMN conflict_restore_json TEXT NOT NULL DEFAULT '{}'")
     _initialized_dbs.add(user_id)
 
 
@@ -191,6 +234,91 @@ def _delete_commit_edit_op(user_id: str, repo_id: str) -> None:
     init_database(user_id)
     with user_tool_connection_context(user_id, TOOL_ID) as conn:
         conn.execute("DELETE FROM git_commit_edit_ops WHERE repo_id=?", (repo_id,))
+
+
+def _active_cherry_pick_op(user_id: str, repo_id: str) -> dict[str, Any] | None:
+    init_database(user_id)
+    with user_tool_connection_context(user_id, TOOL_ID) as conn:
+        row = conn.execute("SELECT * FROM git_cherry_pick_ops WHERE repo_id=?", (repo_id,)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def _save_cherry_pick_op(user_id: str, repo_id: str, values: dict[str, Any]) -> None:
+    init_database(user_id)
+    now = _now()
+    with user_tool_connection_context(user_id, TOOL_ID) as conn:
+        conn.execute(
+            """INSERT INTO git_cherry_pick_ops
+               (repo_id, target_branch_ref, target_branch_name, anchor_sha, anchor_label,
+                expected_tip_sha, commits_json, pending_json, descendant_count, squash, squash_message,
+                keep_descendants, phase, current_index, base_sha, worktree_dir, mode, new_branch_name,
+                push, force_push_confirmed, rewritten, resolved_files_json, resolved_history_json,
+                resolved_file_meta_json, resolved_history_meta_json, conflict_restore_json, created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(repo_id) DO UPDATE SET
+                 target_branch_ref=excluded.target_branch_ref,
+                 target_branch_name=excluded.target_branch_name,
+                 anchor_sha=excluded.anchor_sha,
+                 anchor_label=excluded.anchor_label,
+                 expected_tip_sha=excluded.expected_tip_sha,
+                 commits_json=excluded.commits_json,
+                 pending_json=excluded.pending_json,
+                 descendant_count=excluded.descendant_count,
+                 squash=excluded.squash,
+                 squash_message=excluded.squash_message,
+                 keep_descendants=excluded.keep_descendants,
+                 phase=excluded.phase,
+                 current_index=excluded.current_index,
+                 base_sha=excluded.base_sha,
+                 worktree_dir=excluded.worktree_dir,
+                 mode=excluded.mode,
+                 new_branch_name=excluded.new_branch_name,
+                 push=excluded.push,
+                 force_push_confirmed=excluded.force_push_confirmed,
+                 rewritten=excluded.rewritten,
+                 resolved_files_json=excluded.resolved_files_json,
+                 resolved_history_json=excluded.resolved_history_json,
+                 resolved_file_meta_json=excluded.resolved_file_meta_json,
+                 resolved_history_meta_json=excluded.resolved_history_meta_json,
+                 conflict_restore_json=excluded.conflict_restore_json,
+                 updated_at=excluded.updated_at""",
+            (
+                repo_id,
+                str(values.get("target_branch_ref", "")),
+                str(values.get("target_branch_name", "")),
+                str(values.get("anchor_sha", "")),
+                str(values.get("anchor_label", "")),
+                str(values.get("expected_tip_sha", "")),
+                str(values.get("commits_json", "[]")),
+                str(values.get("pending_json", "[]")),
+                int(values.get("descendant_count", 0) or 0),
+                int(values.get("squash", 0) or 0) if int(values.get("squash", 0) or 0) in {0, 1, 2} else (1 if values.get("squash") else 0),
+                str(values.get("squash_message", "")),
+                int(bool(values.get("keep_descendants", False))),
+                str(values.get("phase", "pick")),
+                int(values.get("current_index", 0) or 0),
+                str(values.get("base_sha", "")),
+                str(values.get("worktree_dir", "")),
+                str(values.get("mode", "new_branch")),
+                str(values.get("new_branch_name", "")),
+                int(bool(values.get("push", False))),
+                int(bool(values.get("force_push_confirmed", False))),
+                int(bool(values.get("rewritten", False))),
+                str(values.get("resolved_files_json", "[]")),
+                str(values.get("resolved_history_json", "{}")),
+                str(values.get("resolved_file_meta_json", "{}")),
+                str(values.get("resolved_history_meta_json", "{}")),
+                str(values.get("conflict_restore_json", "{}")),
+                now,
+                now,
+            ),
+        )
+
+
+def _delete_cherry_pick_op(user_id: str, repo_id: str) -> None:
+    init_database(user_id)
+    with user_tool_connection_context(user_id, TOOL_ID) as conn:
+        conn.execute("DELETE FROM git_cherry_pick_ops WHERE repo_id=?", (repo_id,))
 
 
 # ============================================================
@@ -581,19 +709,33 @@ def _require_repo(user: User, repo_id: str) -> dict[str, Any]:
 
 
 @contextmanager
-def _repo_lock(user_id: str, repo_id: str, *, allow_commit_edit: bool = False) -> Iterator[None]:
+def _repo_lock(
+    user_id: str,
+    repo_id: str,
+    *,
+    allow_commit_edit: bool = False,
+    allow_cherry_pick: bool = False,
+) -> Iterator[None]:
     with _repo_locks_guard:
         lock = _repo_locks.setdefault(f"{user_id}:{repo_id}", threading.Lock())
     if not lock.acquire(blocking=False):
         raise ToolboxError("REPO_BUSY", "该仓库正在执行其他操作，请稍后再试", status_code=409, tool_id=TOOL_ID)
     try:
-        if not allow_commit_edit and _active_commit_edit_op(user_id, repo_id) is not None:
-            raise ToolboxError(
-                "REPO_BUSY",
-                "该仓库有进行中的历史提交修改操作，请先完成或中止后再执行其他操作",
-                status_code=409,
-                tool_id=TOOL_ID,
-            )
+        if not allow_commit_edit and not allow_cherry_pick:
+            if _active_commit_edit_op(user_id, repo_id) is not None:
+                raise ToolboxError(
+                    "REPO_BUSY",
+                    "该仓库有进行中的历史提交修改操作，请先完成或中止后再执行其他操作",
+                    status_code=409,
+                    tool_id=TOOL_ID,
+                )
+            if _active_cherry_pick_op(user_id, repo_id) is not None:
+                raise ToolboxError(
+                    "REPO_BUSY",
+                    "该仓库有进行中的 Cherry-pick 操作，请先完成或中止后再执行其他操作",
+                    status_code=409,
+                    tool_id=TOOL_ID,
+                )
         yield
     finally:
         lock.release()
@@ -972,6 +1114,282 @@ def _commit_edit_operation_payload(tr: Any, op: dict[str, Any]) -> dict[str, Any
     }
 
 
+def _load_resolved_files(op: dict[str, Any]) -> list[str]:
+    try:
+        values = json.loads(op.get("resolved_files_json") or "[]")
+    except Exception:
+        return []
+    if not isinstance(values, list):
+        return []
+    return [str(item) for item in values if isinstance(item, str) and item]
+
+
+def _load_json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    try:
+        values = json.loads(raw or "{}")
+    except Exception:
+        return {}
+    return values if isinstance(values, dict) else {}
+
+
+def _load_resolved_history(op: dict[str, Any]) -> dict[str, list[str]]:
+    raw = _load_json_dict(op.get("resolved_history_json"))
+    result: dict[str, list[str]] = {}
+    for key, value in raw.items():
+        if isinstance(value, list):
+            result[str(key)] = [str(item) for item in value if isinstance(item, str) and item]
+    return result
+
+
+def _cherry_pick_descendant_shas(tr: Any, op: dict[str, Any], work_path: str) -> list[str]:
+    if not bool(op.get("keep_descendants")) or int(op.get("descendant_count") or 0) <= 0:
+        return []
+    anchor_sha = str(op.get("anchor_sha") or "")
+    tip_sha = str(op.get("expected_tip_sha") or "")
+    if not anchor_sha or not tip_sha:
+        return []
+    desc_result = _run_git(tr, work_path, ["rev-list", "--reverse", f"{anchor_sha}..{tip_sha}"], allow_fail=True)
+    if desc_result.code != 0:
+        return []
+    return [line.strip() for line in desc_result.out.splitlines() if line.strip()]
+
+
+def _cherry_pick_rebase_index(tr: Any, work_path: str, count: int) -> int:
+    if count <= 0:
+        return -1
+    script = (
+        f"gd=$(git -C {_q(work_path)} rev-parse --absolute-git-dir 2>/dev/null) || exit 0; "
+        '[ -f "$gd/rebase-merge/msgnum" ] && cat "$gd/rebase-merge/msgnum" || true'
+    )
+    counter = _run_shell(tr, script, max_output=64)
+    try:
+        number = int(counter.out.strip().splitlines()[-1])
+        return max(0, min(number - 1, count - 1))
+    except Exception:
+        return 0
+
+
+def _cherry_pick_current_step_key(tr: Any, op: dict[str, Any], work_path: str) -> tuple[str, str]:
+    phase = str(op.get("phase") or "pick")
+    if phase == "pick":
+        try:
+            pending = json.loads(op.get("pending_json") or "[]")
+        except Exception:
+            pending = []
+        index = max(0, min(int(op.get("current_index") or 0), max(0, len(pending) - 1)))
+        if index < len(pending):
+            sha = str(pending[index])
+            return f"pick:{sha}", sha
+        return "", ""
+    if phase == "replay":
+        descendants = _cherry_pick_descendant_shas(tr, op, work_path)
+        if descendants:
+            index = _cherry_pick_rebase_index(tr, work_path, len(descendants))
+            sha = descendants[index]
+            return f"replay:{sha}", sha
+    return "", ""
+
+
+def _conflict_raw_block_ranges(raw_lines: list[str]) -> list[tuple[int, int]]:
+    blocks: list[tuple[int, int]] = []
+    index = 0
+    while index < len(raw_lines):
+        if not raw_lines[index].startswith("<<<<<<<"):
+            index += 1
+            continue
+        sep = -1
+        scan = index + 1
+        while scan < len(raw_lines):
+            if raw_lines[scan].startswith("======="):
+                sep = scan
+                break
+            scan += 1
+        if sep == -1:
+            index += 1
+            continue
+        end = -1
+        scan = sep + 1
+        while scan < len(raw_lines):
+            if raw_lines[scan].startswith(">>>>>>>"):
+                end = scan
+                break
+            scan += 1
+        if end == -1:
+            index += 1
+            continue
+        blocks.append((index, end + 1))
+        index = end + 1
+    return blocks
+
+
+def _compute_resolved_line_ranges(raw_content: str, resolved_content: str) -> list[list[int]]:
+    raw_lines = raw_content.split("\n")
+    resolved_lines = resolved_content.split("\n")
+    blocks = _conflict_raw_block_ranges(raw_lines)
+    if not blocks:
+        return []
+    matcher = difflib.SequenceMatcher(None, raw_lines, resolved_lines, autojunk=False)
+    ranges: list[list[int]] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if j2 <= j1:
+            continue
+        if tag == "insert":
+            touches = any(start <= i1 <= end for start, end in blocks)
+        else:
+            touches = any(i1 < end and i2 > start for start, end in blocks)
+        if not touches:
+            continue
+        start_line = j1 + 1
+        end_line = j2
+        if ranges and start_line <= ranges[-1][1] + 1:
+            ranges[-1][1] = max(ranges[-1][1], end_line)
+        else:
+            ranges.append([start_line, end_line])
+    return ranges
+
+
+def _cherry_pick_operation_payload(tr: Any, op: dict[str, Any]) -> dict[str, Any]:
+    work_path = op["worktree_dir"]
+    status = _get_status(tr, work_path)
+    conflicts = [item for item in status["files"] if item["conflicted"]]
+    resolved_files = _load_resolved_files(op)
+    resolved_history = _load_resolved_history(op)
+    resolved_meta = _load_json_dict(op.get("resolved_file_meta_json"))
+    resolved_history_meta = _load_json_dict(op.get("resolved_history_meta_json"))
+    current_ranges: dict[str, Any] = {}
+    for path, entry in resolved_meta.items():
+        if isinstance(entry, dict):
+            current_ranges[str(path)] = entry.get("ranges") or []
+    history_ranges: dict[str, dict[str, Any]] = {}
+    for key, step_entries in resolved_history_meta.items():
+        if not isinstance(step_entries, dict):
+            continue
+        step_ranges: dict[str, Any] = {}
+        for path, entry in step_entries.items():
+            if isinstance(entry, dict):
+                step_ranges[str(path)] = entry.get("ranges") or []
+        history_ranges[str(key)] = step_ranges
+    try:
+        commits = json.loads(op.get("commits_json") or "[]")
+    except Exception:
+        commits = []
+    try:
+        pending = json.loads(op.get("pending_json") or "[]")
+    except Exception:
+        pending = []
+    offset = max(0, len(commits) - len(pending))
+    index = max(0, min(int(op.get("current_index") or 0), len(pending)))
+    phase = str(op.get("phase") or "pick")
+    current_sha = pending[index] if phase == "pick" and index < len(pending) else ""
+    handled = offset + index
+
+    step_entries: list[tuple[str, str, str]] = []
+    if offset == 1 and commits:
+        step_entries.append((commits[0], "pick", "done"))
+    for pending_idx, sha in enumerate(pending):
+        if phase == "pick":
+            if pending_idx < index:
+                step_status = "done"
+            elif pending_idx == index:
+                step_status = "conflict" if conflicts else ("resolved" if resolved_files else "pending")
+            else:
+                step_status = "pending"
+        else:
+            step_status = "done"
+        step_entries.append((sha, "pick", step_status))
+
+    descendant_shas = _cherry_pick_descendant_shas(tr, op, work_path)
+    replay_index = -1
+    if phase == "replay" and descendant_shas:
+        replay_index = _cherry_pick_rebase_index(tr, work_path, len(descendant_shas))
+    for desc_idx, sha in enumerate(descendant_shas):
+        if phase == "replay":
+            if desc_idx < replay_index:
+                step_status = "done"
+            elif desc_idx == replay_index:
+                step_status = "conflict" if conflicts else ("resolved" if resolved_files else "pending")
+            else:
+                step_status = "pending"
+        else:
+            step_status = "pending"
+        step_entries.append((sha, "replay", step_status))
+
+    metadata: dict[str, dict[str, str]] = {}
+    step_shas = [sha for sha, _, _ in step_entries]
+    if step_shas:
+        meta_result = _run_git(
+            tr,
+            work_path,
+            ["show", "-s", "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1e", *step_shas],
+            allow_fail=True,
+        )
+        if meta_result.code == 0:
+            for record in meta_result.out.split("\x1e"):
+                record = record.strip("\n")
+                if not record:
+                    continue
+                parts = record.split("\x1f")
+                if len(parts) >= 5:
+                    metadata[parts[0]] = {
+                        "shortSha": parts[1],
+                        "author": parts[2],
+                        "date": parts[3],
+                        "subject": parts[4],
+                    }
+    steps = []
+    for sha, step_phase, step_status in step_entries:
+        info = metadata.get(sha, {})
+        step_key = f"{step_phase}:{sha}"
+        step_resolved = list(resolved_history.get(step_key, []))
+        if step_status in {"resolved", "conflict"}:
+            for path in resolved_files:
+                if path not in step_resolved:
+                    step_resolved.append(path)
+        steps.append(
+            {
+                "sha": sha,
+                "shortSha": info.get("shortSha", sha[:10]),
+                "subject": info.get("subject", ""),
+                "author": info.get("author", ""),
+                "date": info.get("date", ""),
+                "phase": step_phase,
+                "status": step_status,
+                "resolvedConflictFiles": step_resolved,
+                "resolvedFileRanges": history_ranges.get(step_key, {}),
+            }
+        )
+
+    return {
+        "kind": "cherry-pick",
+        "inProgress": True,
+        "conflicts": conflicts,
+        "conflictCount": len(conflicts),
+        "canContinue": len(conflicts) == 0,
+        "status": status,
+        "cherryPick": {
+            "targetBranchName": op.get("target_branch_name", ""),
+            "anchorSha": op.get("anchor_sha", ""),
+            "mode": op.get("mode", ""),
+            "newBranchName": op.get("new_branch_name", ""),
+            "phase": phase,
+            "squash": bool(op.get("squash")),
+            "squashMode": {0: "none", 1: "include", 2: "exclude"}.get(int(op.get("squash") or 0), "none"),
+            "keepDescendants": bool(op.get("keep_descendants")),
+            "selectedCount": len(commits),
+            "pendingCount": len(pending),
+            "handledCount": handled,
+            "currentStep": (handled + 1) if current_sha else handled,
+            "currentCommitSha": current_sha,
+            "descendantCount": int(op.get("descendant_count") or 0),
+            "resolvedConflictFiles": resolved_files,
+            "resolvedFileRanges": current_ranges,
+            "steps": steps,
+        },
+    }
+
+
 def _strip_operation(operation: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in operation.items() if key != "status"}
 
@@ -979,13 +1397,15 @@ def _strip_operation(operation: dict[str, Any]) -> dict[str, Any]:
 def get_overview(user: User, repo_id: str) -> dict[str, Any]:
     repo = _require_repo(user, repo_id)
     active_op = _active_commit_edit_op(user.id, repo_id)
+    active_cp = None if active_op else _active_cherry_pick_op(user.id, repo_id)
     with _transport(user, repo["server_id"]) as tr:
         status = _get_status(tr, repo["repo_path"])
-        operation = (
-            _commit_edit_operation_payload(tr, active_op)
-            if active_op
-            else _operation_payload(tr, repo["repo_path"], status)
-        )
+        if active_op:
+            operation = _commit_edit_operation_payload(tr, active_op)
+        elif active_cp:
+            operation = _cherry_pick_operation_payload(tr, active_cp)
+        else:
+            operation = _operation_payload(tr, repo["repo_path"], status)
         head_result = _run_git(
             tr,
             repo["repo_path"],
@@ -2556,6 +2976,681 @@ def cherry_pick(user: User, repo_id: str, *, commits: list[str]) -> dict[str, An
     return {"status": status_value, "operation": {key: value for key, value in operation.items() if key != "status"}}
 
 
+def _resolve_cherry_pick_commit(tr: Any, repo_path: str, value: str) -> tuple[str, str]:
+    raw = (value or "").strip()
+    if not _SHA_RE.fullmatch(raw):
+        raise ToolboxError("INVALID_REF", "提交哈希不合法", status_code=400, tool_id=TOOL_ID)
+    result = _run_git(tr, repo_path, ["rev-parse", "--verify", f"{raw}^{{commit}}"], allow_fail=True)
+    if result.code != 0:
+        raise ToolboxError("COMMIT_NOT_FOUND", "提交不存在", status_code=404, tool_id=TOOL_ID)
+    full_sha = result.out.strip().splitlines()[-1]
+    subject = _run_git(tr, repo_path, ["show", "-s", "--format=%s", full_sha], allow_fail=True)
+    label = subject.out.strip().splitlines()[0] if subject.code == 0 and subject.out.strip() else full_sha[:10]
+    return full_sha, label[:200]
+
+
+def get_cherry_pick_context(user: User, repo_id: str, *, commit: str) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    raw = (commit or "").strip()
+    if not _SHA_RE.fullmatch(raw):
+        raise ToolboxError("INVALID_REF", "提交哈希不合法", status_code=400, tool_id=TOOL_ID)
+    with _transport(user, repo["server_id"]) as tr:
+        sha, _ = _resolve_cherry_pick_commit(tr, repo["repo_path"], raw)
+        detail_result = _run_git(
+            tr,
+            repo["repo_path"],
+            ["show", "-s", "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%s%x1f%B", sha],
+        )
+        parts = detail_result.out.split("\x1f", 7)
+        if len(parts) < 8:
+            raise ToolboxError("COMMIT_NOT_FOUND", "提交不存在", status_code=404, tool_id=TOOL_ID)
+        parents = [item for item in parts[5].split() if item]
+        status = _get_status(tr, repo["repo_path"])
+        current_branch = "" if status["detached"] else status["branch"]
+        refs_result = _run_git(
+            tr,
+            repo["repo_path"],
+            ["for-each-ref", "--format=%(refname)%1f%(objectname)%1f%(upstream:short)%1f%(HEAD)", "refs/heads"],
+            allow_fail=True,
+        )
+        branches: list[dict[str, Any]] = []
+        for line in refs_result.out.splitlines():
+            if not line.strip():
+                continue
+            fields = line.split("\x1f")
+            if len(fields) < 4:
+                continue
+            full_ref, tip_sha, upstream, head_marker = fields[0], fields[1], fields[2], fields[3]
+            if not full_ref.startswith("refs/heads/"):
+                continue
+            ancestor = _run_git(
+                tr,
+                repo["repo_path"],
+                ["merge-base", "--is-ancestor", sha, tip_sha],
+                allow_fail=True,
+            )
+            if ancestor.code != 0:
+                continue
+            if tip_sha == sha:
+                descendant_count = 0
+            else:
+                count_result = _run_git(
+                    tr,
+                    repo["repo_path"],
+                    ["rev-list", "--count", f"{sha}..{tip_sha}"],
+                    allow_fail=True,
+                )
+                descendant_count = int(count_result.out.strip()) if count_result.code == 0 and count_result.out.strip().isdigit() else 0
+            branches.append(
+                {
+                    "name": full_ref[len("refs/heads/"):],
+                    "fullRef": full_ref,
+                    "current": head_marker.strip() == "*" or full_ref[len("refs/heads/"):] == current_branch,
+                    "tipSha": tip_sha,
+                    "upstream": upstream,
+                    "isTip": tip_sha == sha,
+                    "descendantCount": descendant_count,
+                }
+            )
+        branches.sort(key=lambda item: (0 if item["current"] else 1, 0 if item["isTip"] else 1, item["name"].lower()))
+        default_target = next((item["fullRef"] for item in branches if item["current"]), "")
+        if not default_target and branches:
+            default_target = branches[0]["fullRef"]
+    return {
+        "commit": {
+            "sha": parts[0],
+            "shortSha": parts[1],
+            "author": parts[2],
+            "authorEmail": parts[3],
+            "date": parts[4],
+            "parents": parents,
+            "subject": parts[6],
+            "message": parts[7].strip(),
+        },
+        "label": f"{parts[1]} · {parts[6]}"[:200],
+        "parentSha": parents[0] if parents else "",
+        "branches": branches,
+        "defaultTargetRef": default_target,
+        "currentBranch": current_branch,
+        "worktreeClean": status["clean"],
+    }
+
+
+def get_cherry_pick_ancestors(
+    user: User,
+    repo_id: str,
+    *,
+    commit: str,
+    limit: int = 2000,
+) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    cap = max(1, min(5000, int(limit)))
+    with _transport(user, repo["server_id"]) as tr:
+        sha, _ = _resolve_cherry_pick_commit(tr, repo["repo_path"], commit)
+        result = _run_git(
+            tr,
+            repo["repo_path"],
+            ["rev-list", f"--max-count={cap + 1}", sha],
+            allow_fail=True,
+        )
+        if result.code != 0:
+            raise _git_error(result)
+    shas = [line.strip() for line in result.out.splitlines() if line.strip()]
+    return {"shas": shas[:cap], "truncated": len(shas) > cap}
+
+
+def search_commits(
+    user: User,
+    repo_id: str,
+    *,
+    query: str = "",
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    repo = _require_repo(user, repo_id)
+    q = (query or "").strip()[:200]
+    cap = max(1, min(100, int(limit)))
+    fmt = "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%D%x1f%s%x1e"
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def collect(args: list[str]) -> None:
+        if len(items) >= cap:
+            return
+        result = _run_git(tr, repo["repo_path"], args, allow_fail=True)
+        if result.code != 0:
+            return
+        for item in _parse_commits(result.out):
+            if item["sha"] in seen:
+                continue
+            seen.add(item["sha"])
+            items.append(item)
+            if len(items) >= cap:
+                return
+
+    with _transport(user, repo["server_id"]) as tr:
+        if not q:
+            collect(["log", "--all", "--date-order", f"--max-count={cap}", fmt])
+        else:
+            if _SHA_RE.fullmatch(q):
+                exact = _run_git(tr, repo["repo_path"], ["rev-parse", "--verify", f"{q}^{{commit}}"], allow_fail=True)
+                if exact.code == 0:
+                    sha = exact.out.strip().splitlines()[-1]
+                    collect(["show", "-s", "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%D%x1f%s%x1e", sha])
+            collect(["log", "--all", f"--max-count={cap}", "--regexp-ignore-case", "--fixed-strings", "--grep", q, fmt])
+            collect(["log", "--all", f"--max-count={cap}", "--regexp-ignore-case", "--author", re.escape(q), fmt])
+    return items[:cap]
+
+
+def _run_cherry_pick_pending(tr: Any, user: User, repo: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
+    repo_id = repo["id"]
+    work_path = op["worktree_dir"]
+    pending = json.loads(op.get("pending_json") or "[]")
+    index = int(op.get("current_index") or 0)
+    while index < len(pending):
+        op["phase"] = "pick"
+        op["current_index"] = index
+        op["resolved_files_json"] = "[]"
+        op["resolved_file_meta_json"] = "{}"
+        op["conflict_restore_json"] = "{}"
+        _save_cherry_pick_op(user.id, repo_id, op)
+        result = _run_git(
+            tr,
+            work_path,
+            ["cherry-pick", "--allow-empty", pending[index]],
+            env={"GIT_EDITOR": "true"},
+            allow_fail=True,
+        )
+        kind = _operation_kind(tr, work_path)
+        if kind == "cherry-pick":
+            op["phase"] = "pick"
+            op["current_index"] = index
+            _save_cherry_pick_op(user.id, repo_id, op)
+            operation = _cherry_pick_operation_payload(tr, op)
+            return {"status": "paused", "operation": _strip_operation(operation)}
+        if result.code != 0:
+            raise _git_error(result)
+        index += 1
+        op["current_index"] = index
+    if bool(op.get("squash")):
+        _squash_cherry_pick(tr, op)
+    return _after_cherry_pick_picks(tr, user, repo, op)
+
+
+def _squash_cherry_pick(tr: Any, op: dict[str, Any]) -> None:
+    work_path = op["worktree_dir"]
+    commits = json.loads(op.get("commits_json") or "[]")
+    pending = json.loads(op.get("pending_json") or "[]")
+    squash_mode = int(op.get("squash") or 0)
+    env: dict[str, str] = {"GIT_EDITOR": "true"}
+    first_sha = pending[0] if squash_mode == 2 and pending else (commits[0] if commits else "")
+    if first_sha:
+        info = _run_git(tr, work_path, ["show", "-s", "--format=%an%x1f%ae%x1f%aI", first_sha], allow_fail=True)
+        parts = info.out.strip().split("\x1f") if info.code == 0 else []
+        if len(parts) >= 3:
+            env["GIT_AUTHOR_NAME"] = parts[0]
+            env["GIT_AUTHOR_EMAIL"] = parts[1]
+            env["GIT_AUTHOR_DATE"] = parts[2]
+    _run_git(tr, work_path, ["reset", "--soft", op["base_sha"]])
+    _run_git(tr, work_path, ["commit", "--allow-empty", "-m", op.get("squash_message") or ""], env=env)
+
+
+def _after_cherry_pick_picks(tr: Any, user: User, repo: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
+    work_path = op["worktree_dir"]
+    descendant_count = int(op.get("descendant_count") or 0)
+    if bool(op.get("keep_descendants")) and descendant_count > 0 and op.get("expected_tip_sha"):
+        new_base = _run_git(tr, work_path, ["rev-parse", "HEAD"]).out.strip()
+        pending = json.loads(op.get("pending_json") or "[]")
+        op["phase"] = "replay"
+        op["current_index"] = len(pending)
+        op["resolved_files_json"] = "[]"
+        op["resolved_file_meta_json"] = "{}"
+        op["conflict_restore_json"] = "{}"
+        _save_cherry_pick_op(user.id, repo["id"], op)
+        result = _run_git(
+            tr,
+            work_path,
+            ["rebase", "--onto", new_base, op["anchor_sha"], op["expected_tip_sha"]],
+            timeout=NETWORK_TIMEOUT,
+            env={"GIT_EDITOR": "true", "GIT_SEQUENCE_EDITOR": "true"},
+            allow_fail=True,
+        )
+        kind = _operation_kind(tr, work_path)
+        if kind == "rebase":
+            _save_cherry_pick_op(user.id, repo["id"], op)
+            operation = _cherry_pick_operation_payload(tr, op)
+            return {"status": "paused", "operation": _strip_operation(operation)}
+        if result.code != 0:
+            raise _git_error(result)
+    return _finalize_cherry_pick_op(tr, user, repo, op)
+
+
+def _apply_cherry_pick_result(
+    tr: Any,
+    user: User,
+    repo: dict[str, Any],
+    op: dict[str, Any],
+    *,
+    new_tip: str,
+    is_current_branch: bool,
+) -> dict[str, Any]:
+    repo_path = repo["repo_path"]
+    mode = op["mode"]
+    branch_ref = op["target_branch_ref"]
+    branch_name = op["target_branch_name"]
+    result_branch_ref = branch_ref
+    result_branch_name = branch_name
+    created_new_branch = False
+    if mode == "new_branch":
+        new_branch = _validate_branch_name(op.get("new_branch_name") or "")
+        new_ref = f"refs/heads/{new_branch}"
+        exists = _run_git(tr, repo_path, ["show-ref", "--verify", "--quiet", new_ref], allow_fail=True)
+        if exists.code == 0:
+            raise ToolboxError("BRANCH_ALREADY_EXISTS", f"分支「{new_branch}」已存在", status_code=409, tool_id=TOOL_ID)
+        zero_sha = "0" * 40
+        updated = _run_git(tr, repo_path, ["update-ref", new_ref, new_tip, zero_sha], allow_fail=True)
+        if updated.code != 0:
+            raise ToolboxError("BRANCH_CHANGED", "创建分支失败：分支名冲突或仓库已变化", status_code=409, tool_id=TOOL_ID)
+        result_branch_ref = new_ref
+        result_branch_name = new_branch
+        created_new_branch = True
+    else:
+        updated = _run_git(tr, repo_path, ["update-ref", branch_ref, new_tip, op["expected_tip_sha"]], allow_fail=True)
+        if updated.code != 0:
+            raise ToolboxError("BRANCH_CHANGED", "提交时目标分支已被更新，请刷新后重试", status_code=409, tool_id=TOOL_ID)
+        if is_current_branch:
+            _run_git(tr, repo_path, ["reset", "--hard", new_tip])
+    pushed = False
+    push_error: str | None = None
+    if bool(op.get("push")) and mode == "overwrite":
+        upstream = _run_git(
+            tr,
+            repo_path,
+            ["for-each-ref", "--format=%(upstream:remotename)%1f%(upstream:remoteref)", branch_ref],
+            allow_fail=True,
+        )
+        fields = upstream.out.strip().split("\x1f") if upstream.code == 0 else []
+        if len(fields) >= 2 and fields[0] and fields[1]:
+            remote_name, remote_ref = fields[0], fields[1]
+            ancestor = _run_git(
+                tr,
+                repo_path,
+                ["merge-base", "--is-ancestor", op["expected_tip_sha"], new_tip],
+                allow_fail=True,
+            )
+            rewritten = ancestor.code != 0
+            push_args = ["push"]
+            if rewritten:
+                if not bool(op.get("force_push_confirmed")):
+                    push_error = "覆盖历史后推送需要确认使用 --force-with-lease"
+                else:
+                    push_args.append("--force-with-lease")
+            if push_error is None:
+                push_args += [remote_name, f"{branch_ref}:{remote_ref}"]
+                with _deploy_key_file(tr, user, repo["deploy_key_id"]) as key_path:
+                    push_result = _run_git(
+                        tr,
+                        repo_path,
+                        push_args,
+                        timeout=NETWORK_TIMEOUT,
+                        key_path=key_path,
+                        allow_fail=True,
+                    )
+                if push_result.code == 0:
+                    pushed = True
+                else:
+                    push_error = _sanitize((push_result.err or push_result.out).strip() or "推送到远端失败")
+        else:
+            push_error = "目标分支未设置跟踪分支"
+    return {
+        "branchRef": result_branch_ref,
+        "branchName": result_branch_name,
+        "newTip": new_tip,
+        "createdNewBranch": created_new_branch,
+        "pushed": pushed,
+        "pushError": push_error,
+    }
+
+
+def _finalize_cherry_pick_op(tr: Any, user: User, repo: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
+    repo_id = repo["id"]
+    repo_path = repo["repo_path"]
+    work_path = op["worktree_dir"]
+    mode = op["mode"]
+    branch_ref = op["target_branch_ref"]
+    branch_name = op["target_branch_name"]
+    new_tip = _run_git(tr, work_path, ["rev-parse", "HEAD"]).out.strip()
+    is_current_branch = False
+    if mode == "overwrite":
+        main_status = _get_status(tr, repo_path)
+        is_current_branch = not main_status["detached"] and main_status["branch"] == branch_name
+        if is_current_branch and not main_status["clean"]:
+            raise ToolboxError(
+                "DIRTY_WORKTREE",
+                "当前工作区有未提交修改，无法同步目标分支，请清理后重试",
+                status_code=400,
+                tool_id=TOOL_ID,
+            )
+        tip_now = _run_git(tr, repo_path, ["rev-parse", f"refs/heads/{branch_name}"], allow_fail=True)
+        if tip_now.code != 0 or tip_now.out.strip() != op["expected_tip_sha"]:
+            raise ToolboxError("BRANCH_CHANGED", "提交时目标分支已被更新，请刷新后重试", status_code=409, tool_id=TOOL_ID)
+    else:
+        new_branch = _validate_branch_name(op.get("new_branch_name") or "")
+        exists = _run_git(tr, repo_path, ["show-ref", "--verify", "--quiet", f"refs/heads/{new_branch}"], allow_fail=True)
+        if exists.code == 0:
+            raise ToolboxError("BRANCH_ALREADY_EXISTS", f"分支「{new_branch}」已存在", status_code=409, tool_id=TOOL_ID)
+    _cleanup_worktree(tr, repo_path, work_path)
+    result = _apply_cherry_pick_result(tr, user, repo, op, new_tip=new_tip, is_current_branch=is_current_branch)
+    _delete_cherry_pick_op(user.id, repo_id)
+    operation = _operation_payload(tr, repo_path)
+    return {
+        "status": "completed",
+        "operation": _strip_operation(operation),
+        "result": result,
+    }
+
+
+def apply_cherry_pick(
+    user: User,
+    repo_id: str,
+    *,
+    anchor_commit: str,
+    commits: list[str],
+    target_branch_ref: str = "",
+    expected_branch_tip_sha: str = "",
+    keep_descendants: bool = False,
+    squash: bool = False,
+    squash_mode: str = "",
+    squash_message: str = "",
+    mode: str = "new_branch",
+    new_branch_name: str = "",
+    push: bool = False,
+    confirmed_overwrite: bool = False,
+    confirmed_force_push: bool = False,
+) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    if mode not in {"new_branch", "overwrite"}:
+        raise ToolboxError("INVALID_MODE", "提交方式不合法", status_code=400, tool_id=TOOL_ID)
+    if not commits or len(commits) > MAX_CHERRY_PICK_COMMITS:
+        raise ToolboxError("INVALID_INPUT", f"请选择 1-{MAX_CHERRY_PICK_COMMITS} 个提交", status_code=400, tool_id=TOOL_ID)
+    raw_commits: list[str] = []
+    for item in commits:
+        value = (item or "").strip()
+        if not _SHA_RE.fullmatch(value):
+            raise ToolboxError("INVALID_REF", "Cherry-pick 提交哈希不合法", status_code=400, tool_id=TOOL_ID)
+        raw_commits.append(value)
+    if len({value.lower() for value in raw_commits}) != len(raw_commits):
+        raise ToolboxError("INVALID_INPUT", "提交列表中不能包含重复提交", status_code=400, tool_id=TOOL_ID)
+    anchor_raw = (anchor_commit or "").strip()
+    if not _SHA_RE.fullmatch(anchor_raw):
+        raise ToolboxError("INVALID_REF", "基准提交哈希不合法", status_code=400, tool_id=TOOL_ID)
+    if anchor_raw.lower() not in {value.lower() for value in raw_commits}:
+        raise ToolboxError("INVALID_INPUT", "当前提交必须保留在待应用提交列表中", status_code=400, tool_id=TOOL_ID)
+    effective_squash_mode = (squash_mode or ("include" if squash else "none")).strip()
+    if effective_squash_mode not in {"none", "include", "exclude"}:
+        raise ToolboxError("INVALID_INPUT", "合并方式不合法", status_code=400, tool_id=TOOL_ID)
+    if effective_squash_mode != "none":
+        if len(raw_commits) < 2:
+            raise ToolboxError("INVALID_INPUT", "至少选择两个提交才能合并为一个提交", status_code=400, tool_id=TOOL_ID)
+        squash_message = (squash_message or "").strip()
+        if not squash_message:
+            raise ToolboxError("INVALID_INPUT", "请输入合并后的提交信息", status_code=400, tool_id=TOOL_ID)
+        if len(squash_message) > 5000:
+            raise ToolboxError("INVALID_INPUT", "合并提交信息过长", status_code=400, tool_id=TOOL_ID)
+    else:
+        squash_message = ""
+    branch_ref = (target_branch_ref or "").strip()
+    branch = ""
+    if branch_ref:
+        if not branch_ref.startswith("refs/heads/"):
+            raise ToolboxError("INVALID_BRANCH", "目标分支引用不合法", status_code=400, tool_id=TOOL_ID)
+        branch = _validate_branch_name(branch_ref[len("refs/heads/"):])
+        branch_ref = f"refs/heads/{branch}"
+    expected_tip = (expected_branch_tip_sha or "").strip()
+    if mode == "new_branch":
+        new_branch = _validate_branch_name(new_branch_name)
+        if push:
+            raise ToolboxError("INVALID_INPUT", "新分支暂不支持自动推送", status_code=400, tool_id=TOOL_ID)
+        if branch_ref and not expected_tip:
+            expected_tip = ""
+    else:
+        if not branch_ref:
+            raise ToolboxError("INVALID_BRANCH", "覆盖模式需要指定目标分支", status_code=400, tool_id=TOOL_ID)
+        if not confirmed_overwrite:
+            raise ToolboxError("CONFIRMATION_REQUIRED", "覆盖原分支需要二次确认", status_code=400, tool_id=TOOL_ID)
+    audit_operation = "cherry-pick-apply"
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, audit_operation) as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            repo_path = repo["repo_path"]
+            if _operation_kind(tr, repo_path) != "none":
+                raise ToolboxError("REPO_BUSY", "当前仓库有进行中的 Git 操作，请先完成或中止", status_code=409, tool_id=TOOL_ID)
+            resolved_commits: list[str] = []
+            resolved_labels: dict[str, str] = {}
+            for value in raw_commits:
+                full_sha, label = _resolve_cherry_pick_commit(tr, repo_path, value)
+                if full_sha in resolved_commits:
+                    raise ToolboxError("INVALID_INPUT", "提交列表中不能包含重复提交", status_code=400, tool_id=TOOL_ID)
+                resolved_commits.append(full_sha)
+                resolved_labels[full_sha] = label
+            anchor_sha, anchor_label = _resolve_cherry_pick_commit(tr, repo_path, anchor_raw)
+            if anchor_sha not in resolved_commits:
+                raise ToolboxError("INVALID_INPUT", "当前提交必须保留在待应用提交列表中", status_code=400, tool_id=TOOL_ID)
+            anchor_parent_result = _run_git(tr, repo_path, ["rev-parse", "--verify", f"{anchor_sha}^"], allow_fail=True)
+            parent_sha = anchor_parent_result.out.strip() if anchor_parent_result.code == 0 else ""
+            descendants = 0
+            tip_sha = ""
+            if branch_ref:
+                tip_result = _run_git(tr, repo_path, ["rev-parse", f"refs/heads/{branch}"], allow_fail=True)
+                if tip_result.code != 0:
+                    raise ToolboxError("BRANCH_NOT_FOUND", f"分支「{branch}」不存在", status_code=404, tool_id=TOOL_ID)
+                tip_sha = tip_result.out.strip()
+                if not expected_tip or not (tip_sha.startswith(expected_tip) or expected_tip.startswith(tip_sha)):
+                    raise ToolboxError("BRANCH_CHANGED", "目标分支的最新提交已发生变化，请刷新后重试", status_code=409, tool_id=TOOL_ID)
+                expected_tip = tip_sha
+                ancestor = _run_git(tr, repo_path, ["merge-base", "--is-ancestor", anchor_sha, tip_sha], allow_fail=True)
+                if ancestor.code != 0:
+                    raise ToolboxError("COMMIT_NOT_ON_BRANCH", "当前提交不属于目标分支历史", status_code=400, tool_id=TOOL_ID)
+                if tip_sha != anchor_sha:
+                    count_result = _run_git(tr, repo_path, ["rev-list", "--count", f"{anchor_sha}..{tip_sha}"], allow_fail=True)
+                    descendants = int(count_result.out.strip()) if count_result.code == 0 and count_result.out.strip().isdigit() else 0
+                    if descendants > MAX_REBASE_COMMITS:
+                        raise ToolboxError(
+                            "CHERRY_PICK_RANGE_TOO_LARGE",
+                            f"后续提交超过 {MAX_REBASE_COMMITS} 个，无法在当前操作中重放",
+                            status_code=400,
+                            tool_id=TOOL_ID,
+                        )
+            elif keep_descendants:
+                raise ToolboxError("INVALID_INPUT", "未指定目标分支时不能保留后续提交", status_code=400, tool_id=TOOL_ID)
+            if descendants > 0 and not keep_descendants and mode == "overwrite":
+                raise ToolboxError(
+                    "INVALID_MODE",
+                    "不保留后续提交时只能创建新分支，避免丢失原分支后续提交",
+                    status_code=400,
+                    tool_id=TOOL_ID,
+                )
+            if effective_squash_mode == "exclude" and resolved_commits[0] != anchor_sha:
+                raise ToolboxError(
+                    "INVALID_INPUT",
+                    "合并（不含当前提交）时，当前提交必须位于提交列表第一位",
+                    status_code=400,
+                    tool_id=TOOL_ID,
+                )
+            preserve_anchor = resolved_commits[0] == anchor_sha and effective_squash_mode != "include"
+            if not preserve_anchor and not parent_sha:
+                raise ToolboxError(
+                    "INVALID_INPUT",
+                    "根提交不支持调整顺序、替换或合并；请保留在当前提交之后追加",
+                    status_code=400,
+                    tool_id=TOOL_ID,
+                )
+            base_sha = anchor_sha if preserve_anchor else parent_sha
+            pending = resolved_commits[1:] if preserve_anchor else list(resolved_commits)
+            if not pending:
+                raise ToolboxError("NO_CHANGES", "请至少添加一个要 cherry-pick 的提交", status_code=400, tool_id=TOOL_ID)
+            if mode == "new_branch":
+                exists = _run_git(tr, repo_path, ["show-ref", "--verify", "--quiet", f"refs/heads/{new_branch}"], allow_fail=True)
+                if exists.code == 0:
+                    raise ToolboxError("BRANCH_ALREADY_EXISTS", f"分支「{new_branch}」已存在", status_code=409, tool_id=TOOL_ID)
+            tipped = bool(branch_ref) and descendants == 0
+            expect_rewritten = not (tipped and preserve_anchor)
+            if mode == "overwrite" and push and expect_rewritten and not confirmed_force_push:
+                raise ToolboxError(
+                    "FORCE_PUSH_CONFIRMATION_REQUIRED",
+                    "覆盖历史后推送需要使用 --force-with-lease 并二次确认",
+                    status_code=400,
+                    tool_id=TOOL_ID,
+                )
+            status_main = _get_status(tr, repo_path)
+            if mode == "overwrite":
+                target_is_current = not status_main["detached"] and status_main["branch"] == branch
+                if target_is_current and not status_main["clean"]:
+                    raise ToolboxError(
+                        "DIRTY_WORKTREE",
+                        "当前工作区有未提交修改，请先清理后再覆盖当前分支",
+                        status_code=400,
+                        tool_id=TOOL_ID,
+                    )
+            worktree_dir = f"/tmp/{TEMP_PREFIX}wt_{uuid.uuid4().hex}"
+            add_result = _run_git(
+                tr,
+                repo_path,
+                ["worktree", "add", "--detach", "--", worktree_dir, base_sha],
+                allow_fail=True,
+            )
+            if add_result.code != 0:
+                raise _git_error(add_result)
+            op_values: dict[str, Any] = {
+                "target_branch_ref": branch_ref,
+                "target_branch_name": branch,
+                "anchor_sha": anchor_sha,
+                "anchor_label": anchor_label,
+                "expected_tip_sha": expected_tip,
+                "commits_json": json.dumps(resolved_commits),
+                "pending_json": json.dumps(pending),
+                "descendant_count": descendants,
+                "squash": 1 if effective_squash_mode == "include" else 2 if effective_squash_mode == "exclude" else 0,
+                "squash_message": squash_message,
+                "keep_descendants": bool(keep_descendants),
+                "phase": "pick",
+                "current_index": 0,
+                "base_sha": base_sha,
+                "worktree_dir": worktree_dir,
+                "mode": mode,
+                "new_branch_name": new_branch_name if mode == "new_branch" else "",
+                "push": bool(push),
+                "force_push_confirmed": bool(confirmed_force_push),
+                "rewritten": bool(expect_rewritten),
+                "resolved_files_json": "[]",
+                "resolved_history_json": "{}",
+                "resolved_file_meta_json": "{}",
+                "resolved_history_meta_json": "{}",
+                "conflict_restore_json": "{}",
+            }
+            _save_cherry_pick_op(user.id, repo_id, op_values)
+            try:
+                result = _run_cherry_pick_pending(tr, user, repo, op_values)
+            except Exception:
+                _cleanup_worktree(tr, repo_path, worktree_dir)
+                _delete_cherry_pick_op(user.id, repo_id)
+                raise
+            if result["status"] == "paused":
+                audit["summary"] = f"{branch or new_branch_name} paused ({len(resolved_commits)} commits)"
+            else:
+                final = result.get("result") or {}
+                audit["summary"] = (
+                    f"{final.get('branchName', branch or new_branch_name)} "
+                    f"cherry-pick {len(resolved_commits)} commits -> {str(final.get('newTip', ''))[:10]}"
+                )
+            return result
+
+
+def _continue_cherry_pick_operation(
+    user: User,
+    repo: dict[str, Any],
+    op: dict[str, Any],
+    action: str,
+) -> dict[str, Any]:
+    repo_id = repo["id"]
+    repo_path = repo["repo_path"]
+    work_path = op["worktree_dir"]
+    with _repo_lock(user.id, repo_id, allow_cherry_pick=True), _audited(user, repo_id, f"cherry-pick-{action}") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            phase = str(op.get("phase") or "pick")
+            if action == "abort":
+                if phase == "replay":
+                    _run_git(tr, work_path, ["rebase", "--abort"], allow_fail=True)
+                else:
+                    _run_git(tr, work_path, ["cherry-pick", "--abort"], allow_fail=True)
+                _cleanup_worktree(tr, repo_path, work_path)
+                _delete_cherry_pick_op(user.id, repo_id)
+                operation = _operation_payload(tr, repo_path)
+                audit["summary"] = f"abort {op.get('target_branch_name') or op.get('new_branch_name') or ''}"
+                return {
+                    "status": "done",
+                    "aborted": True,
+                    "operation": _strip_operation(operation),
+                    "output": "已中止 Cherry-pick 操作。",
+                }
+            if action == "continue":
+                pre_status = _get_status(tr, work_path)
+                if any(item["conflicted"] for item in pre_status["files"]):
+                    raise ToolboxError("GIT_CONFLICT", "仍有未解决的冲突文件，请全部标记为已解决后再继续", status_code=400, tool_id=TOOL_ID)
+            try:
+                if phase == "replay":
+                    args = ["rebase", "--continue" if action == "continue" else "--skip"]
+                    result = _run_git(
+                        tr,
+                        work_path,
+                        args,
+                        timeout=NETWORK_TIMEOUT,
+                        env={"GIT_EDITOR": "true", "GIT_SEQUENCE_EDITOR": "true"},
+                        allow_fail=True,
+                    )
+                    kind = _operation_kind(tr, work_path)
+                    if kind == "rebase":
+                        replay_status = _get_status(tr, work_path)
+                        if any(item["conflicted"] for item in replay_status["files"]):
+                            op["resolved_files_json"] = "[]"
+                            op["resolved_file_meta_json"] = "{}"
+                            op["conflict_restore_json"] = "{}"
+                        _save_cherry_pick_op(user.id, repo_id, op)
+                        operation = _cherry_pick_operation_payload(tr, op)
+                        return {
+                            "status": "paused",
+                            "operation": _strip_operation(operation),
+                            "output": (result.out or result.err).strip()[:1000],
+                        }
+                    if result.code != 0:
+                        raise _git_error(result)
+                    result_data = _finalize_cherry_pick_op(tr, user, repo, op)
+                    audit["summary"] = f"{action} replay {op.get('target_branch_name') or ''}"
+                    return result_data
+                args = ["cherry-pick", "--continue" if action == "continue" else "--skip"]
+                result = _run_git(tr, work_path, args, env={"GIT_EDITOR": "true"}, allow_fail=True)
+                kind = _operation_kind(tr, work_path)
+                if kind == "cherry-pick":
+                    _save_cherry_pick_op(user.id, repo_id, op)
+                    operation = _cherry_pick_operation_payload(tr, op)
+                    return {
+                        "status": "paused",
+                        "operation": _strip_operation(operation),
+                        "output": (result.out or result.err).strip()[:1000],
+                    }
+                if result.code != 0:
+                    raise _git_error(result)
+                pending = json.loads(op.get("pending_json") or "[]")
+                op["current_index"] = min(int(op.get("current_index") or 0) + 1, len(pending))
+                op["phase"] = "pick"
+                _save_cherry_pick_op(user.id, repo_id, op)
+                result_data = _run_cherry_pick_pending(tr, user, repo, op)
+                audit["summary"] = f"{action} {op.get('target_branch_name') or op.get('new_branch_name') or ''}"
+                return result_data
+            except Exception:
+                _cleanup_worktree(tr, repo_path, work_path)
+                _delete_cherry_pick_op(user.id, repo_id)
+                raise
+
+
 def get_rebase_plan(user: User, repo_id: str, *, base_ref: str, head_ref: str = "HEAD") -> dict[str, Any]:
     repo = _require_repo(user, repo_id)
     base = _validate_ref(base_ref, field="baseRef")
@@ -2758,12 +3853,14 @@ def start_interactive_rebase(
 def get_operation_state(user: User, repo_id: str) -> dict[str, Any]:
     repo = _require_repo(user, repo_id)
     active_op = _active_commit_edit_op(user.id, repo_id)
+    active_cp = None if active_op else _active_cherry_pick_op(user.id, repo_id)
     with _transport(user, repo["server_id"]) as tr:
-        operation = (
-            _commit_edit_operation_payload(tr, active_op)
-            if active_op
-            else _operation_payload(tr, repo["repo_path"])
-        )
+        if active_op:
+            operation = _commit_edit_operation_payload(tr, active_op)
+        elif active_cp:
+            operation = _cherry_pick_operation_payload(tr, active_cp)
+        else:
+            operation = _operation_payload(tr, repo["repo_path"])
     return {**_strip_operation(operation), "rebasePlan": get_rebase_plan_state(user, repo_id)}
 
 
@@ -2774,6 +3871,9 @@ def continue_operation(user: User, repo_id: str, action: str) -> dict[str, Any]:
     active_op = _active_commit_edit_op(user.id, repo_id)
     if active_op is not None:
         return _continue_commit_edit(user, repo, active_op, action)
+    active_cp = _active_cherry_pick_op(user.id, repo_id)
+    if active_cp is not None:
+        return _continue_cherry_pick_operation(user, repo, active_cp, action)
     with _repo_lock(user.id, repo_id), _audited(user, repo_id, f"operation-{action}") as audit:
         with _transport(user, repo["server_id"]) as tr:
             kind = _operation_kind(tr, repo["repo_path"])
@@ -2827,20 +3927,53 @@ def continue_operation(user: User, repo_id: str, action: str) -> dict[str, Any]:
     return payload
 
 
-def get_conflict_file(user: User, repo_id: str, path: str) -> dict[str, Any]:
+def get_conflict_file(user: User, repo_id: str, path: str, *, strategy: str = "") -> dict[str, Any]:
     repo = _require_repo(user, repo_id)
     rel_path = _safe_rel_path(path)
+    if strategy and strategy not in {"ours", "theirs", "both"}:
+        raise ToolboxError("INVALID_STRATEGY", "冲突预览策略不合法", status_code=400, tool_id=TOOL_ID)
     active_op = _active_commit_edit_op(user.id, repo_id)
-    work_path = active_op["worktree_dir"] if active_op else repo["repo_path"]
+    active_cp = None if active_op else _active_cherry_pick_op(user.id, repo_id)
+    work_path = active_op["worktree_dir"] if active_op else active_cp["worktree_dir"] if active_cp else repo["repo_path"]
     with _transport(user, repo["server_id"]) as tr:
         status = _get_status(tr, work_path)
         conflicted = any(item["path"] == rel_path and item["conflicted"] for item in status["files"])
-        if not conflicted:
-            raise ToolboxError("NOT_CONFLICTED", "该文件当前不是冲突文件", status_code=400, tool_id=TOOL_ID)
-        data = _read_remote_file(tr, _remote_path(work_path, rel_path))
-        content = data.decode("utf-8", errors="replace")
-        binary = b"\x00" in data[:8192]
-    return {"path": rel_path, "content": "" if binary else content, "binary": binary}
+        if strategy:
+            if not conflicted:
+                raise ToolboxError("NOT_CONFLICTED", "该文件当前不是冲突文件", status_code=400, tool_id=TOOL_ID)
+            if strategy in {"ours", "theirs"}:
+                stage = "2" if strategy == "ours" else "3"
+                preview = _run_git(tr, work_path, ["show", f":{stage}:{rel_path}"], allow_fail=True)
+                if preview.code != 0:
+                    raise ToolboxError("PREVIEW_UNAVAILABLE", "无法预览该解决策略，请手动编辑冲突内容", status_code=400, tool_id=TOOL_ID)
+                content = preview.out
+            else:
+                ours = _run_git(tr, work_path, ["show", f":2:{rel_path}"], allow_fail=True)
+                theirs = _run_git(tr, work_path, ["show", f":3:{rel_path}"], allow_fail=True)
+                if ours.code != 0 or theirs.code != 0:
+                    raise ToolboxError("PREVIEW_UNAVAILABLE", "无法预览双方合并内容，请手动编辑冲突内容", status_code=400, tool_id=TOOL_ID)
+                content = ours.out
+                if content and not content.endswith("\n"):
+                    content += "\n"
+                content += theirs.out
+            binary = "\x00" in content[:4096]
+            return {
+                "path": rel_path,
+                "content": "" if binary else content,
+                "binary": binary,
+                "previewStrategy": strategy,
+            }
+        if conflicted:
+            data = _read_remote_file(tr, _remote_path(work_path, rel_path))
+            content = data.decode("utf-8", errors="replace")
+            binary = b"\x00" in data[:8192]
+            return {"path": rel_path, "content": "" if binary else content, "binary": binary, "resolved": False}
+        if active_cp and rel_path in _load_resolved_files(active_cp):
+            data = _read_remote_file(tr, _remote_path(work_path, rel_path))
+            content = data.decode("utf-8", errors="replace")
+            binary = b"\x00" in data[:8192]
+            return {"path": rel_path, "content": "" if binary else content, "binary": binary, "resolved": True}
+        raise ToolboxError("NOT_CONFLICTED", "该文件当前不是冲突文件", status_code=400, tool_id=TOOL_ID)
 
 
 def resolve_conflict(user: User, repo_id: str, path: str, *, strategy: str, content: str = "") -> dict[str, Any]:
@@ -2849,12 +3982,35 @@ def resolve_conflict(user: User, repo_id: str, path: str, *, strategy: str, cont
     if strategy not in {"ours", "theirs", "both", "manual"}:
         raise ToolboxError("INVALID_STRATEGY", "冲突解决策略不合法", status_code=400, tool_id=TOOL_ID)
     active_op = _active_commit_edit_op(user.id, repo_id)
-    work_path = active_op["worktree_dir"] if active_op else repo["repo_path"]
-    with _repo_lock(user.id, repo_id, allow_commit_edit=True), _audited(user, repo_id, "resolve-conflict") as audit:
+    active_cp = None if active_op else _active_cherry_pick_op(user.id, repo_id)
+    work_path = active_op["worktree_dir"] if active_op else active_cp["worktree_dir"] if active_cp else repo["repo_path"]
+    with _repo_lock(user.id, repo_id, allow_commit_edit=True, allow_cherry_pick=True), _audited(user, repo_id, "resolve-conflict") as audit:
         with _transport(user, repo["server_id"]) as tr:
             status = _get_status(tr, work_path)
             if not any(item["path"] == rel_path and item["conflicted"] for item in status["files"]):
                 raise ToolboxError("NOT_CONFLICTED", "该文件当前不是冲突文件", status_code=400, tool_id=TOOL_ID)
+            if active_cp:
+                restore_map = _load_json_dict(active_cp.get("conflict_restore_json"))
+                if rel_path not in restore_map:
+                    stages_result = _run_git(tr, work_path, ["ls-files", "-u", "-z", "--", rel_path], allow_fail=True)
+                    stages: list[dict[str, Any]] = []
+                    if stages_result.code == 0:
+                        for entry in stages_result.out.split("\0"):
+                            if not entry:
+                                continue
+                            meta, _, _ = entry.partition("\t")
+                            bits = meta.split()
+                            if len(bits) >= 3 and bits[2].isdigit():
+                                stages.append({"mode": bits[0], "sha": bits[1], "stage": int(bits[2])})
+                    try:
+                        raw_data = _read_remote_file(tr, _remote_path(work_path, rel_path))
+                        raw_binary = b"\x00" in raw_data[:8192]
+                        raw_content = "" if raw_binary else raw_data.decode("utf-8", errors="replace")
+                    except Exception:
+                        raw_binary = True
+                        raw_content = ""
+                    restore_map[rel_path] = {"stages": stages, "content": raw_content, "binary": raw_binary}
+                    active_cp["conflict_restore_json"] = json.dumps(restore_map)
             if strategy in {"ours", "theirs"}:
                 _run_git(tr, work_path, ["checkout", f"--{strategy}", "--", rel_path])
                 _run_git(tr, work_path, ["add", "--", rel_path])
@@ -2878,16 +4034,182 @@ def resolve_conflict(user: User, repo_id: str, path: str, *, strategy: str, cont
                     raise ToolboxError("UNRESOLVED_CONFLICT_MARKERS", "内容中仍包含冲突标记，请清理后再保存", status_code=400, tool_id=TOOL_ID)
                 _write_remote_file(tr, _remote_path(work_path, rel_path), content)
                 _run_git(tr, work_path, ["add", "--", rel_path])
-            operation = (
-                _commit_edit_operation_payload(tr, active_op)
-                if active_op
-                else _operation_payload(tr, repo["repo_path"])
-            )
+            if active_cp:
+                resolved = _load_resolved_files(active_cp)
+                if rel_path not in resolved:
+                    resolved.append(rel_path)
+                active_cp["resolved_files_json"] = json.dumps(resolved)
+                step_key, _ = _cherry_pick_current_step_key(tr, active_cp, work_path)
+                if step_key:
+                    history = _load_resolved_history(active_cp)
+                    files = history.get(step_key, [])
+                    if rel_path not in files:
+                        files.append(rel_path)
+                    history[step_key] = files
+                    active_cp["resolved_history_json"] = json.dumps(history)
+                snapshot = _load_json_dict(active_cp.get("conflict_restore_json")).get(rel_path)
+                if isinstance(snapshot, dict) and not bool(snapshot.get("binary")):
+                    raw_content = str(snapshot.get("content") or "")
+                    try:
+                        final_data = _read_remote_file(tr, _remote_path(work_path, rel_path))
+                        final_binary = b"\x00" in final_data[:8192]
+                        final_content = "" if final_binary else final_data.decode("utf-8", errors="replace")
+                    except Exception:
+                        final_binary = True
+                        final_content = ""
+                    ranges = [] if final_binary else _compute_resolved_line_ranges(raw_content, final_content)
+                    meta_entry = {"ranges": ranges, "content": final_content, "binary": final_binary}
+                    file_meta = _load_json_dict(active_cp.get("resolved_file_meta_json"))
+                    file_meta[rel_path] = meta_entry
+                    active_cp["resolved_file_meta_json"] = json.dumps(file_meta)
+                    if step_key:
+                        history_meta = _load_json_dict(active_cp.get("resolved_history_meta_json"))
+                        step_meta = history_meta.get(step_key)
+                        if not isinstance(step_meta, dict):
+                            step_meta = {}
+                        step_meta[rel_path] = meta_entry
+                        history_meta[step_key] = step_meta
+                        active_cp["resolved_history_meta_json"] = json.dumps(history_meta)
+                _save_cherry_pick_op(user.id, repo_id, active_cp)
+            if active_op:
+                operation = _commit_edit_operation_payload(tr, active_op)
+            elif active_cp:
+                operation = _cherry_pick_operation_payload(tr, active_cp)
+            else:
+                operation = _operation_payload(tr, repo["repo_path"])
             audit["summary"] = f"{rel_path} ({strategy})"
     return {
         "operation": _strip_operation(operation),
         "status": operation["status"],
         "rebasePlan": get_rebase_plan_state(user, repo_id),
+    }
+
+
+def unresolve_conflict(user: User, repo_id: str, path: str) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    rel_path = _safe_rel_path(path)
+    active_op = _active_commit_edit_op(user.id, repo_id)
+    if active_op is not None:
+        raise ToolboxError("UNSUPPORTED_OPERATION", "仅 Cherry-pick 冲突支持还原冲突状态", status_code=400, tool_id=TOOL_ID)
+    active_cp = _active_cherry_pick_op(user.id, repo_id)
+    if active_cp is None:
+        raise ToolboxError("NO_OPERATION", "当前没有进行中的 Cherry-pick 操作", status_code=400, tool_id=TOOL_ID)
+    work_path = active_cp["worktree_dir"]
+    with _repo_lock(user.id, repo_id, allow_cherry_pick=True), _audited(user, repo_id, "unresolve-conflict") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            resolved = _load_resolved_files(active_cp)
+            if rel_path not in resolved:
+                raise ToolboxError("NOT_RESOLVED", "该文件当前不是已解决状态", status_code=400, tool_id=TOOL_ID)
+            restore_map = _load_json_dict(active_cp.get("conflict_restore_json"))
+            snapshot = restore_map.get(rel_path)
+            if not isinstance(snapshot, dict):
+                raise ToolboxError("RESTORE_UNAVAILABLE", "缺少该文件的冲突快照，无法还原", status_code=400, tool_id=TOOL_ID)
+            if bool(snapshot.get("binary")):
+                raise ToolboxError("RESTORE_UNSUPPORTED", "二进制冲突文件不支持还原为冲突状态", status_code=400, tool_id=TOOL_ID)
+            stages = snapshot.get("stages")
+            if not isinstance(stages, list) or not stages:
+                raise ToolboxError("RESTORE_UNAVAILABLE", "缺少冲突阶段信息，无法还原", status_code=400, tool_id=TOOL_ID)
+            raw_content = str(snapshot.get("content") or "")
+            stage_lines: list[str] = []
+            for item in stages:
+                if not isinstance(item, dict):
+                    continue
+                mode = str(item.get("mode") or "").strip()
+                sha = str(item.get("sha") or "").strip()
+                try:
+                    stage_no = int(item.get("stage") or 0)
+                except Exception:
+                    stage_no = 0
+                if not mode or not sha or stage_no not in {1, 2, 3}:
+                    continue
+                stage_lines.append(f"{mode} {sha} {stage_no}\t{rel_path}\n")
+            if not stage_lines:
+                raise ToolboxError("RESTORE_UNAVAILABLE", "冲突阶段信息不完整，无法还原", status_code=400, tool_id=TOOL_ID)
+            _write_remote_file(tr, _remote_path(work_path, rel_path), raw_content)
+            _run_git(tr, work_path, ["update-index", "--force-remove", "--", rel_path], allow_fail=True)
+            temp_path = f"/tmp/{TEMP_PREFIX}idx_{uuid.uuid4().hex}"
+            try:
+                tr.write_bytes(temp_path, "".join(stage_lines).encode("utf-8"), 0o600)
+                index_result = _run_shell(
+                    tr,
+                    f"git -C {_q(work_path)} update-index --index-info < {_q(temp_path)}",
+                )
+                if index_result.code != 0:
+                    raise ToolboxError(
+                        "RESTORE_FAILED",
+                        _sanitize(index_result.err or index_result.out or "无法还原冲突状态"),
+                        status_code=400,
+                        tool_id=TOOL_ID,
+                    )
+            finally:
+                try:
+                    tr.remove_path(temp_path)
+                except Exception:
+                    pass
+            after_status = _get_status(tr, work_path)
+            if not any(item["path"] == rel_path and item["conflicted"] for item in after_status["files"]):
+                raise ToolboxError("RESTORE_FAILED", "还原冲突状态失败，请重试", status_code=400, tool_id=TOOL_ID)
+            resolved = [item for item in resolved if item != rel_path]
+            active_cp["resolved_files_json"] = json.dumps(resolved)
+            step_key, _ = _cherry_pick_current_step_key(tr, active_cp, work_path)
+            if step_key:
+                history = _load_resolved_history(active_cp)
+                if step_key in history:
+                    remaining = [item for item in history[step_key] if item != rel_path]
+                    if remaining:
+                        history[step_key] = remaining
+                    else:
+                        history.pop(step_key, None)
+                    active_cp["resolved_history_json"] = json.dumps(history)
+            file_meta = _load_json_dict(active_cp.get("resolved_file_meta_json"))
+            if rel_path in file_meta:
+                file_meta.pop(rel_path, None)
+                active_cp["resolved_file_meta_json"] = json.dumps(file_meta)
+            if step_key:
+                history_meta = _load_json_dict(active_cp.get("resolved_history_meta_json"))
+                step_meta = history_meta.get(step_key)
+                if isinstance(step_meta, dict) and rel_path in step_meta:
+                    step_meta.pop(rel_path, None)
+                    if step_meta:
+                        history_meta[step_key] = step_meta
+                    else:
+                        history_meta.pop(step_key, None)
+                    active_cp["resolved_history_meta_json"] = json.dumps(history_meta)
+            _save_cherry_pick_op(user.id, repo_id, active_cp)
+            operation = _cherry_pick_operation_payload(tr, active_cp)
+            audit["summary"] = rel_path
+    return {
+        "operation": _strip_operation(operation),
+        "status": operation["status"],
+        "rebasePlan": get_rebase_plan_state(user, repo_id),
+    }
+
+
+def get_cherry_pick_resolved_file(
+    user: User,
+    repo_id: str,
+    *,
+    step_key: str,
+    path: str,
+) -> dict[str, Any]:
+    _require_repo(user, repo_id)
+    rel_path = _safe_rel_path(path)
+    key = (step_key or "").strip()
+    if not key:
+        raise ToolboxError("INVALID_INPUT", "缺少提交步骤标识", status_code=400, tool_id=TOOL_ID)
+    active_cp = _active_cherry_pick_op(user.id, repo_id)
+    if active_cp is None:
+        raise ToolboxError("NO_OPERATION", "当前没有进行中的 Cherry-pick 操作", status_code=404, tool_id=TOOL_ID)
+    history_meta = _load_json_dict(active_cp.get("resolved_history_meta_json"))
+    step_meta = history_meta.get(key)
+    entry = step_meta.get(rel_path) if isinstance(step_meta, dict) else None
+    if not isinstance(entry, dict):
+        raise ToolboxError("RESOLVED_FILE_NOT_FOUND", "没有找到该提交的已解决文件快照", status_code=404, tool_id=TOOL_ID)
+    return {
+        "path": rel_path,
+        "content": "" if bool(entry.get("binary")) else str(entry.get("content") or ""),
+        "ranges": entry.get("ranges") or [],
+        "binary": bool(entry.get("binary")),
     }
 
 

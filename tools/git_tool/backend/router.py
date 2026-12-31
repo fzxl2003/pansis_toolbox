@@ -163,6 +163,22 @@ class CherryPickPayload(BaseModel):
     commits: list[str] = Field(min_length=1, max_length=100)
 
 
+class CherryPickApplyPayload(BaseModel):
+    anchorCommit: str = Field(min_length=4, max_length=64)
+    commits: list[str] = Field(min_length=1, max_length=service.MAX_CHERRY_PICK_COMMITS)
+    targetBranchRef: str = Field(default="", max_length=300)
+    expectedBranchTipSha: str = Field(default="", max_length=64)
+    keepDescendants: bool = False
+    squash: bool = False
+    squashMode: Literal["none", "include", "exclude"] | None = None
+    squashMessage: str = Field(default="", max_length=5000)
+    mode: Literal["new_branch", "overwrite"] = "new_branch"
+    newBranchName: str = Field(default="", max_length=200)
+    push: bool = False
+    confirmedOverwrite: bool = False
+    confirmedForcePush: bool = False
+
+
 class ResolveConflictPayload(BaseModel):
     strategy: Literal["ours", "theirs", "both", "manual"]
     content: str = Field(default="", max_length=service.MAX_FILE_SIZE)
@@ -389,6 +405,17 @@ def list_commits(
     )
 
 
+@router.get("/repositories/{repo_id}/commits/search")
+def search_commits(
+    request: Request,
+    repo_id: str,
+    q: str = Query(default="", max_length=200),
+    limit: int = Query(default=30, ge=1, le=100),
+) -> dict[str, Any]:
+    user = require_user(request)
+    return {"items": service.search_commits(user, repo_id, query=q, limit=limit)}
+
+
 @router.get("/repositories/{repo_id}/commits/{sha}")
 def get_commit(request: Request, repo_id: str, sha: str) -> dict[str, Any]:
     user = require_user(request)
@@ -598,6 +625,64 @@ def cherry_pick(request: Request, repo_id: str, payload: CherryPickPayload) -> d
     return service.cherry_pick(user, repo_id, commits=payload.commits)
 
 
+@router.get("/repositories/{repo_id}/cherry-pick/context")
+def get_cherry_pick_context(
+    request: Request,
+    repo_id: str,
+    commit: str = Query(min_length=4, max_length=64),
+) -> dict[str, Any]:
+    user = require_user(request)
+    return service.get_cherry_pick_context(user, repo_id, commit=commit)
+
+
+@router.get("/repositories/{repo_id}/cherry-pick/resolved-file")
+def get_cherry_pick_resolved_file(
+    request: Request,
+    repo_id: str,
+    stepKey: str = Query(min_length=1, max_length=300),
+    path: str = Query(min_length=1, max_length=1000),
+) -> dict[str, Any]:
+    user = require_user(request)
+    return service.get_cherry_pick_resolved_file(user, repo_id, step_key=stepKey, path=path)
+
+
+@router.get("/repositories/{repo_id}/cherry-pick/ancestors")
+def get_cherry_pick_ancestors(
+    request: Request,
+    repo_id: str,
+    commit: str = Query(min_length=4, max_length=64),
+    limit: int = Query(default=2000, ge=1, le=5000),
+) -> dict[str, Any]:
+    user = require_user(request)
+    return service.get_cherry_pick_ancestors(user, repo_id, commit=commit, limit=limit)
+
+
+@router.post("/repositories/{repo_id}/cherry-pick/apply")
+def apply_cherry_pick(
+    request: Request,
+    repo_id: str,
+    payload: CherryPickApplyPayload,
+) -> dict[str, Any]:
+    user = require_user(request)
+    return service.apply_cherry_pick(
+        user,
+        repo_id,
+        anchor_commit=payload.anchorCommit,
+        commits=payload.commits,
+        target_branch_ref=payload.targetBranchRef,
+        expected_branch_tip_sha=payload.expectedBranchTipSha,
+        keep_descendants=payload.keepDescendants,
+        squash=payload.squash,
+        squash_mode=payload.squashMode or "",
+        squash_message=payload.squashMessage,
+        mode=payload.mode,
+        new_branch_name=payload.newBranchName,
+        push=payload.push,
+        confirmed_overwrite=payload.confirmedOverwrite,
+        confirmed_force_push=payload.confirmedForcePush,
+    )
+
+
 @router.get("/repositories/{repo_id}/operation")
 def get_operation(request: Request, repo_id: str) -> dict[str, Any]:
     user = require_user(request)
@@ -605,9 +690,20 @@ def get_operation(request: Request, repo_id: str) -> dict[str, Any]:
 
 
 @router.get("/repositories/{repo_id}/conflicts/{path:path}")
-def get_conflict_file(request: Request, repo_id: str, path: str) -> dict[str, Any]:
+def get_conflict_file(
+    request: Request,
+    repo_id: str,
+    path: str,
+    strategy: str = Query(default=""),
+) -> dict[str, Any]:
     user = require_user(request)
-    return service.get_conflict_file(user, repo_id, path)
+    return service.get_conflict_file(user, repo_id, path, strategy=strategy)
+
+
+@router.post("/repositories/{repo_id}/conflicts/{path:path}/unresolve")
+def unresolve_conflict(request: Request, repo_id: str, path: str) -> dict[str, Any]:
+    user = require_user(request)
+    return service.unresolve_conflict(user, repo_id, path)
 
 
 @router.post("/repositories/{repo_id}/conflicts/{path:path}/resolve")

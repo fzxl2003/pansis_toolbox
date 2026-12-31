@@ -13,7 +13,7 @@ import {
 import { apiGet } from '../../../frontend/src/api/client';
 import type { GithubKey } from '../../../frontend/src/api/settings';
 import type { Overview, Repo, Server, TabKey } from './types';
-import { API, errorMessage, formatDate, statusKind } from './utils';
+import { API, errorMessage, formatDate, operationKindLabel, statusKind } from './utils';
 import { ConflictsModal, SettingsModal } from './modals';
 import { ChangesTab } from './ChangesTab';
 import { BranchesHub } from './BranchesHub';
@@ -159,11 +159,16 @@ export function RepoWorkspace({
         <div className="gt-operation-banner" role="status">
           <span className="gt-operation-icon"><AlertTriangle size={17} /></span>
           <div>
-            <strong>{operation.kind === 'commit-edit' ? '历史提交修改重放中' : `${operation.kind} 进行中`}</strong>
+            <strong>{operationKindLabel(operation.kind)} 进行中</strong>
             <small>
               {operation.conflictCount > 0
                 ? `还有 ${operation.conflictCount} 个冲突文件需要解决`
                 : '冲突已全部解决，可以继续完成操作'}
+              {operation.kind === 'cherry-pick' && operation.cherryPick
+                ? operation.cherryPick.phase === 'replay'
+                  ? ` · 正在重放后续提交（${operation.cherryPick.descendantCount} 个）`
+                  : ` · 选中提交进度 ${operation.cherryPick.currentStep}/${operation.cherryPick.selectedCount}`
+                : ''}
             </small>
           </div>
           <button className="gt-btn gt-btn-primary gt-btn-sm" type="button" onClick={() => setConflictsOpen(true)}>

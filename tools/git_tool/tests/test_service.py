@@ -897,3 +897,646 @@ def test_clone_push_fetch_pull_and_deploy_key_cleanup(tmp_path: Path) -> None:
     service.save_preferences(USER_A, {"lastRepoId": repo_id})
     assert service.get_preferences(USER_A)["lastRepoId"] == repo_id
     assert service.get_preferences(USER_B) == {}
+
+
+def _create_branch_commit(path: Path, branch: str, filename: str, content: str, message: str, *, start: str = "main") -> str:
+    _git(path, "switch", "-c", branch, start)
+    (path / filename).write_text(content, encoding="utf-8")
+    _git(path, "add", filename)
+    _git(path, "commit", "-m", message)
+    sha = _git(path, "rev-parse", "HEAD")
+    _git(path, "switch", "main")
+    return sha
+
+
+def test_cherry_pick_context_and_search(tmp_path: Path) -> None:
+    path = make_repo(tmp_path / "repo")
+    server = create_server(USER_A)
+    repo = register(USER_A, server, path)
+    repo_id = repo["id"]
+
+    (path / "a.txt").write_text("main m1\n", encoding="utf-8")
+    _git(path, "add", "a.txt")
+    _git(path, "commit", "-m", "main m1")
+    m1 = _git(path, "rev-parse", "HEAD")
+    _git(path, "switch", "-c", "feature/search")
+    (path / "feature.txt").write_text("feature f1\n", encoding="utf-8")
+    _git(path, "add", "feature.txt")
+    _git(path, "commit", "-m", "feature first")
+    f1 = _git(path, "rev-parse", "HEAD")
+    (path / "feature2.txt").write_text("feature f2\n", encoding="utf-8")
+    _git(path, "add", "feature2.txt")
+    _git(path, "commit", "-m", "feature second")
+    f2 = _git(path, "rev-parse", "HEAD")
+    _git(path, "switch", "main")
+    (path / "b.txt").write_text("main m2\n", encoding="utf-8")
+    _git(path, "add", "b.txt")
+    _git(path, "commit", "-m", "main m2")
+    m2 = _git(path, "rev-parse", "HEAD")
+
+    context = service.get_cherry_pick_context(USER_A, repo_id, commit=f1)
+    assert context["commit"]["sha"] == f1
+    assert context["parentSha"] == m1
+    assert [item["name"] for item in context["branches"]] == ["feature/search"]
+    branch_info = context["branches"][0]
+    assert branch_info["isTip"] is False
+    assert branch_info["descendantCount"] == 1
+    assert branch_info["current"] is False
+    assert context["defaultTargetRef"] == "refs/heads/feature/search"
+    assert context["currentBranch"] == "main"
+
+    tip_context = service.get_cherry_pick_context(USER_A, repo_id, commit=m2)
+    assert tip_context["parentSha"] == m1
+    main_info = tip_context["branches"][0]
+    assert main_info["name"] == "main"
+    assert main_info["isTip"] is True
+    assert main_info["descendantCount"] == 0
+    assert main_info["current"] is True
+
+    ancestors = service.get_cherry_pick_ancestors(USER_A, repo_id, commit=m2)
+    assert m2 in ancestors["shas"] and m1 in ancestors["shas"]
+    assert f1 not in ancestors["shas"] and f2 not in ancestors["shas"]
+
+    searched = service.search_commits(USER_A, repo_id, query="feature second")
+    assert [item["sha"] for item in searched] == [f2]
+    searched_author = service.search_commits(USER_A, repo_id, query="Test User")
+    assert {item["sha"] for item in searched_author} >= {f1, f2, m1, m2}
+    searched_sha = service.search_commits(USER_A, repo_id, query=f2[:8])
+    assert any(item["sha"] == f2 for item in searched_sha)
+    recent = service.search_commits(USER_A, repo_id, query="", limit=3)
+    assert len(recent) == 3
+
+
+def test_cherry_pick_append_and_new_branch(tmp_path: Path) -> None:
+    path = make_repo(tmp_path / "repo")
+    server = create_server(USER_A)
+    repo = register(USER_A, server, path)
+    repo_id = repo["id"]
+
+    (path / "m1.txt").write_text("m1\n", encoding="utf-8")
+    _git(path, "add", "m1.txt")
+    _git(path, "commit", "-m", "main m1")
+    m1 = _git(path, "rev-parse", "HEAD")
+    _git(path, "switch", "-c", "feature/pick")
+    (path / "p1.txt").write_text("pick 1\n", encoding="utf-8")
+    _git(path, "add", "p1.txt")
+    _git(path, "commit", "-m", "pick one")
+    p1 = _git(path, "rev-parse", "HEAD")
+    (path / "p2.txt").write_text("pick 2\n", encoding="utf-8")
+    _git(path, "add", "p2.txt")
+    _git(path, "commit", "-m", "pick two")
+    p2 = _git(path, "rev-parse", "HEAD")
+    _git(path, "switch", "main")
+    (path / "m2.txt").write_text("m2\n", encoding="utf-8")
+    _git(path, "add", "m2.txt")
+    _git(path, "commit", "-m", "main m2")
+    m2 = _git(path, "rev-parse", "HEAD")
+
+    appended = service.apply_cherry_pick(
+        USER_A,
+        repo_id,
+        anchor_commit=m2,
+        commits=[m2, p1, p2],
+        target_branch_ref="refs/heads/main",
+        expected_branch_tip_sha=m2,
+        mode="overwrite",
+        confirmed_overwrite=True,
+    )
+    assert appended["status"] == "completed"
+    assert appended["result"]["branchName"] == "main"
+    new_tip = appended["result"]["newTip"]
+    assert _git(path, "rev-parse", "main") == new_tip
+    assert _git(path, "rev-parse", "HEAD") == new_tip
+    assert _git(path, "rev-parse", f"{new_tip}~2") == m2
+    subjects = _git(path, "log", "--format=%s", "--reverse", f"{m1}..main").splitlines()
+    assert subjects == ["main m2", "pick one", "pick two"]
+    assert (path / "p1.txt").read_text(encoding="utf-8") == "pick 1\n"
+    assert (path / "p2.txt").read_text(encoding="utf-8") == "pick 2\n"
+    main_after = new_tip
+
+    new_branch = service.apply_cherry_pick(
+        USER_A,
+        repo_id,
+        anchor_commit=m2,
+        commits=[m2, p1],
+        target_branch_ref="refs/heads/main",
+        expected_branch_tip_sha=main_after,
+        mode="new_branch",
+        new_branch_name="feature/picked",
+    )
+    assert new_branch["status"] == "completed"
+    assert new_branch["result"]["createdNewBranch"] is True
+    assert _git(path, "rev-parse", "main") == main_after
+    branch_subjects = _git(path, "log", "--format=%s", "--reverse", f"{m1}..feature/picked").splitlines()
+    assert branch_subjects == ["main m2", "pick one"]
+    assert _git(path, "show", "feature/picked:p1.txt") == "pick 1"
+
+
+def test_cherry_pick_descendants_overwrite_reorder_and_new_branch(tmp_path: Path) -> None:
+    path = make_repo(tmp_path / "repo")
+    server = create_server(USER_A)
+    repo = register(USER_A, server, path)
+    repo_id = repo["id"]
+
+    _git(path, "switch", "-c", "work")
+    (path / "a.txt").write_text("a1\n", encoding="utf-8")
+    _git(path, "add", "a.txt")
+    _git(path, "commit", "-m", "work a")
+    a = _git(path, "rev-parse", "HEAD")
+    (path / "b.txt").write_text("b1\n", encoding="utf-8")
+    _git(path, "add", "b.txt")
+    _git(path, "commit", "-m", "work b")
+    b = _git(path, "rev-parse", "HEAD")
+    (path / "c.txt").write_text("c1\n", encoding="utf-8")
+    _git(path, "add", "c.txt")
+    _git(path, "commit", "-m", "work c")
+    old_tip = _git(path, "rev-parse", "HEAD")
+    _git(path, "switch", "main")
+    (path / "main.txt").write_text("main\n", encoding="utf-8")
+    _git(path, "add", "main.txt")
+    _git(path, "commit", "-m", "main commit")
+    main_tip = _git(path, "rev-parse", "HEAD")
+    _git(path, "switch", "-c", "other", "main")
+    (path / "x.txt").write_text("x1\n", encoding="utf-8")
+    _git(path, "add", "x.txt")
+    _git(path, "commit", "-m", "other x")
+    x = _git(path, "rev-parse", "HEAD")
+    _git(path, "switch", "main")
+
+    # Reject non-tip overwrite when descendants are not kept.
+    with pytest.raises(ToolboxError) as exc:
+        service.apply_cherry_pick(
+            USER_A,
+            repo_id,
+            anchor_commit=a,
+            commits=[a, x],
+            target_branch_ref="refs/heads/work",
+            expected_branch_tip_sha=old_tip,
+            keep_descendants=False,
+            mode="overwrite",
+            confirmed_overwrite=True,
+        )
+    assert exc.value.code == "INVALID_MODE"
+
+    # Non-tip, do not keep descendants: new branch only.
+    detached = service.apply_cherry_pick(
+        USER_A,
+        repo_id,
+        anchor_commit=a,
+        commits=[a, x],
+        target_branch_ref="refs/heads/work",
+        expected_branch_tip_sha=old_tip,
+        keep_descendants=False,
+        mode="new_branch",
+        new_branch_name="picked/drop-later",
+    )
+    assert detached["status"] == "completed"
+    assert _git(path, "rev-parse", "refs/heads/work") == old_tip
+    subjects = _git(path, "log", "--format=%s", "--reverse", "main..picked/drop-later").splitlines()
+    assert subjects == ["work a", "other x"]
+
+    # Keep descendants and overwrite original branch: insert x after a, replay b, c.
+    kept = service.apply_cherry_pick(
+        USER_A,
+        repo_id,
+        anchor_commit=a,
+        commits=[a, x],
+        target_branch_ref="refs/heads/work",
+        expected_branch_tip_sha=old_tip,
+        keep_descendants=True,
+        mode="overwrite",
+        confirmed_overwrite=True,
+    )
+    assert kept["status"] == "completed"
+    assert kept["result"]["branchName"] == "work"
+    assert kept["result"]["newTip"] != old_tip
+    subjects = _git(path, "log", "--format=%s", "--reverse", "main..work").splitlines()
+    assert subjects == ["work a", "other x", "work b", "work c"]
+    assert _git(path, "rev-parse", f"{kept['result']['newTip']}~3") == a
+    assert _git(path, "show", "work:x.txt") == "x1"
+    assert _git(path, "rev-parse", "main") == main_tip
+
+    # Reorder anchor: [x, a] replaces a with x then a (new hash), then replay b, c.
+    new_work_tip = kept["result"]["newTip"]
+    reordered = service.apply_cherry_pick(
+        USER_A,
+        repo_id,
+        anchor_commit=a,
+        commits=[x, a],
+        target_branch_ref="refs/heads/work",
+        expected_branch_tip_sha=new_work_tip,
+        keep_descendants=True,
+        mode="new_branch",
+        new_branch_name="picked/reordered",
+    )
+    assert reordered["status"] == "completed"
+    subjects = _git(path, "log", "--format=%s", "--reverse", "main..picked/reordered").splitlines()
+    assert subjects == ["other x", "work a", "work b", "work c"]
+    assert _git(path, "rev-parse", "refs/heads/work") == new_work_tip
+    # Reordered anchor is a recreated commit (different parent/hash).
+    assert _git(path, "rev-parse", "picked/reordered~2") != a
+
+    # Branch changed conflict check.
+    with pytest.raises(ToolboxError) as exc:
+        service.apply_cherry_pick(
+            USER_A,
+            repo_id,
+            anchor_commit=b,
+            commits=[b, x],
+            target_branch_ref="refs/heads/work",
+            expected_branch_tip_sha=old_tip,
+            keep_descendants=True,
+            mode="new_branch",
+            new_branch_name="picked/stale",
+        )
+    assert exc.value.code == "BRANCH_CHANGED"
+
+
+def test_cherry_pick_squash_and_validation(tmp_path: Path) -> None:
+    path = make_repo(tmp_path / "repo")
+    server = create_server(USER_A)
+    repo = register(USER_A, server, path)
+    repo_id = repo["id"]
+
+    _git(path, "switch", "-c", "squash-src")
+    (path / "one.txt").write_text("one\n", encoding="utf-8")
+    _git(path, "add", "one.txt")
+    _git(path, "commit", "-m", "one")
+    one = _git(path, "rev-parse", "HEAD")
+    (path / "two.txt").write_text("two\n", encoding="utf-8")
+    _git(path, "add", "two.txt")
+    _git(path, "commit", "-m", "two")
+    two = _git(path, "rev-parse", "HEAD")
+    _git(path, "switch", "main")
+
+    squashed = service.apply_cherry_pick(
+        USER_A,
+        repo_id,
+        anchor_commit=one,
+        commits=[one, two],
+        target_branch_ref="refs/heads/squash-src",
+        expected_branch_tip_sha=two,
+        squash=True,
+        squash_message="squashed one and two",
+        mode="new_branch",
+        new_branch_name="squash-result",
+    )
+    assert squashed["status"] == "completed"
+    tip = squashed["result"]["newTip"]
+    assert _git(path, "log", "-1", "--format=%s", tip) == "squashed one and two"
+    assert _git(path, "rev-parse", f"{tip}^") == _git(path, "rev-parse", f"{one}^")
+    assert _git(path, "show", f"{tip}:one.txt") == "one"
+    assert _git(path, "show", f"{tip}:two.txt") == "two"
+    assert _git(path, "show", "-s", "--format=%an", tip) == "Test User"
+
+    # Validations: duplicate commit, missing anchor, single-commit squash, root reorder.
+    with pytest.raises(ToolboxError) as exc:
+        service.apply_cherry_pick(
+            USER_A, repo_id, anchor_commit=one, commits=[one, one],
+            target_branch_ref="refs/heads/squash-src", expected_branch_tip_sha=two,
+            mode="new_branch", new_branch_name="dup",
+        )
+    assert exc.value.code == "INVALID_INPUT"
+    with pytest.raises(ToolboxError) as exc:
+        service.apply_cherry_pick(
+            USER_A, repo_id, anchor_commit=one, commits=[two],
+            target_branch_ref="refs/heads/squash-src", expected_branch_tip_sha=two,
+            mode="new_branch", new_branch_name="missing-anchor",
+        )
+    assert exc.value.code == "INVALID_INPUT"
+    with pytest.raises(ToolboxError) as exc:
+        service.apply_cherry_pick(
+            USER_A, repo_id, anchor_commit=one, commits=[one],
+            target_branch_ref="refs/heads/squash-src", expected_branch_tip_sha=two,
+            squash=True, squash_message="x",
+            mode="new_branch", new_branch_name="single-squash",
+        )
+    assert exc.value.code == "INVALID_INPUT"
+    # Dirty worktree blocks overwriting the current checked-out branch.
+    _git(path, "switch", "squash-src")
+    (path / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+    with pytest.raises(ToolboxError) as exc:
+        service.apply_cherry_pick(
+            USER_A, repo_id, anchor_commit=two, commits=[two, one],
+            target_branch_ref="refs/heads/squash-src", expected_branch_tip_sha=two,
+            mode="overwrite", confirmed_overwrite=True,
+        )
+    assert exc.value.code == "DIRTY_WORKTREE"
+    (path / "dirty.txt").unlink()
+
+
+def test_cherry_pick_sequential_conflicts_skip_abort(tmp_path: Path) -> None:
+    path = make_repo(tmp_path / "repo")
+    server = create_server(USER_A)
+    repo = register(USER_A, server, path)
+    repo_id = repo["id"]
+
+    (path / "README.md").write_text("main base\n", encoding="utf-8")
+    _git(path, "add", "README.md")
+    _git(path, "commit", "-m", "main base")
+    base = _git(path, "rev-parse", "HEAD")
+    initial = _git(path, "rev-parse", "HEAD~1")
+    _git(path, "switch", "-c", "conflict-src", initial)
+    (path / "README.md").write_text("source x\n", encoding="utf-8")
+    _git(path, "add", "README.md")
+    _git(path, "commit", "-m", "source x")
+    x = _git(path, "rev-parse", "HEAD")
+    (path / "README.md").write_text("source y\n", encoding="utf-8")
+    _git(path, "add", "README.md")
+    _git(path, "commit", "-m", "source y")
+    y = _git(path, "rev-parse", "HEAD")
+    _git(path, "switch", "main")
+
+    first = service.apply_cherry_pick(
+        USER_A,
+        repo_id,
+        anchor_commit=base,
+        commits=[base, x, y],
+        target_branch_ref="refs/heads/main",
+        expected_branch_tip_sha=base,
+        mode="new_branch",
+        new_branch_name="conflict-resolved",
+    )
+    assert first["status"] == "paused"
+    operation = service.get_operation_state(USER_A, repo_id)
+    assert operation["kind"] == "cherry-pick"
+    assert operation["cherryPick"]["phase"] == "pick"
+    assert operation["cherryPick"]["currentStep"] == 2
+    assert any(item["path"] == "README.md" for item in operation["conflicts"])
+    assert [step["status"] for step in operation["cherryPick"]["steps"]] == ["done", "conflict", "pending"]
+    preview = service.get_conflict_file(USER_A, repo_id, "README.md", strategy="theirs")
+    assert preview["previewStrategy"] == "theirs"
+    assert "source x" in preview["content"]
+    assert "<<<<<<<" in service.get_conflict_file(USER_A, repo_id, "README.md")["content"]
+
+    # Other mutations are blocked while paused.
+    with pytest.raises(ToolboxError) as exc:
+        service.create_branch(USER_A, repo_id, name="blocked-while-cherry-pick")
+    assert exc.value.code == "REPO_BUSY"
+
+    resolved_state = service.resolve_conflict(USER_A, repo_id, "README.md", strategy="manual", content="resolved one\n")
+    assert resolved_state["operation"]["cherryPick"]["resolvedConflictFiles"] == ["README.md"]
+    assert [step["status"] for step in resolved_state["operation"]["cherryPick"]["steps"]] == ["done", "resolved", "pending"]
+    resolved_view = service.get_conflict_file(USER_A, repo_id, "README.md")
+    assert resolved_view["resolved"] is True
+    assert resolved_view["content"] == "resolved one\n"
+    second = service.continue_operation(USER_A, repo_id, "continue")
+    assert second["status"] == "paused"
+    operation = service.get_operation_state(USER_A, repo_id)
+    assert operation["cherryPick"]["currentStep"] == 3
+    assert operation["cherryPick"]["resolvedConflictFiles"] == []
+    assert [step["status"] for step in operation["cherryPick"]["steps"]] == ["done", "done", "conflict"]
+    assert any(item["path"] == "README.md" for item in operation["conflicts"])
+    service.resolve_conflict(USER_A, repo_id, "README.md", strategy="manual", content="resolved two\n")
+    done = service.continue_operation(USER_A, repo_id, "continue")
+    assert done["status"] == "completed"
+    assert done["result"]["branchName"] == "conflict-resolved"
+    assert _git(path, "show", "conflict-resolved:README.md") == "resolved two"
+    assert _git(path, "rev-parse", "main") == base
+    assert service.get_operation_state(USER_A, repo_id)["kind"] == "none"
+
+    # Skip path: skip first conflicting pick, skip second, branch completes.
+    skipped = service.apply_cherry_pick(
+        USER_A,
+        repo_id,
+        anchor_commit=base,
+        commits=[base, x, y],
+        target_branch_ref="refs/heads/main",
+        expected_branch_tip_sha=base,
+        mode="new_branch",
+        new_branch_name="conflict-skipped",
+    )
+    assert skipped["status"] == "paused"
+    step1 = service.continue_operation(USER_A, repo_id, "skip")
+    assert step1["status"] == "paused"
+    step2 = service.continue_operation(USER_A, repo_id, "skip")
+    assert step2["status"] == "completed"
+    assert _git(path, "show", "conflict-skipped:README.md") == "main base"
+
+    # Abort path: cleans op and worktree, does not create branch.
+    aborted_start = service.apply_cherry_pick(
+        USER_A,
+        repo_id,
+        anchor_commit=base,
+        commits=[base, x],
+        target_branch_ref="refs/heads/main",
+        expected_branch_tip_sha=base,
+        mode="new_branch",
+        new_branch_name="conflict-aborted",
+    )
+    assert aborted_start["status"] == "paused"
+    aborted = service.continue_operation(USER_A, repo_id, "abort")
+    assert aborted["status"] == "done"
+    assert aborted["aborted"] is True
+    assert service.get_operation_state(USER_A, repo_id)["kind"] == "none"
+    with pytest.raises(subprocess.CalledProcessError):
+        _git(path, "rev-parse", "--verify", "refs/heads/conflict-aborted")
+
+
+def test_cherry_pick_replay_conflict_continue_and_abort(tmp_path: Path) -> None:
+    path = make_repo(tmp_path / "repo")
+    server = create_server(USER_A)
+    repo = register(USER_A, server, path)
+    repo_id = repo["id"]
+    initial = _git(path, "rev-parse", "HEAD")
+
+    _git(path, "switch", "-c", "work/replay")
+    (path / "a.txt").write_text("a\n", encoding="utf-8")
+    _git(path, "add", "a.txt")
+    _git(path, "commit", "-m", "work add a")
+    a = _git(path, "rev-parse", "HEAD")
+    (path / "README.md").write_text("work readme\n", encoding="utf-8")
+    _git(path, "add", "README.md")
+    _git(path, "commit", "-m", "work modify readme")
+    (path / "c.txt").write_text("c\n", encoding="utf-8")
+    _git(path, "add", "c.txt")
+    _git(path, "commit", "-m", "work add c")
+    work_tip = _git(path, "rev-parse", "HEAD")
+    _git(path, "switch", "-c", "other/replay", initial)
+    (path / "README.md").write_text("other readme\n", encoding="utf-8")
+    _git(path, "add", "README.md")
+    _git(path, "commit", "-m", "other modify readme")
+    x = _git(path, "rev-parse", "HEAD")
+    _git(path, "switch", "main")
+
+    paused = service.apply_cherry_pick(
+        USER_A,
+        repo_id,
+        anchor_commit=a,
+        commits=[a, x],
+        target_branch_ref="refs/heads/work/replay",
+        expected_branch_tip_sha=work_tip,
+        keep_descendants=True,
+        mode="new_branch",
+        new_branch_name="replay-resolved",
+    )
+    assert paused["status"] == "paused"
+    operation = service.get_operation_state(USER_A, repo_id)
+    assert operation["cherryPick"]["phase"] == "replay"
+    assert operation["cherryPick"]["descendantCount"] == 2
+    assert any(item["path"] == "README.md" for item in operation["conflicts"])
+    assert "<<<<<<<" in service.get_conflict_file(USER_A, repo_id, "README.md")["content"]
+    service.resolve_conflict(USER_A, repo_id, "README.md", strategy="manual", content="replay resolved\n")
+    done = service.continue_operation(USER_A, repo_id, "continue")
+    assert done["status"] == "completed"
+    assert done["result"]["branchName"] == "replay-resolved"
+    assert _git(path, "show", "replay-resolved:README.md") == "replay resolved"
+    assert _git(path, "show", "replay-resolved:c.txt") == "c"
+    subjects = _git(path, "log", "--format=%s", "--reverse", "main..replay-resolved").splitlines()
+    assert subjects == ["work add a", "other modify readme", "work modify readme", "work add c"]
+    assert _git(path, "rev-parse", "work/replay") == work_tip
+
+    # Abort while a replay conflict is pending.
+    paused_again = service.apply_cherry_pick(
+        USER_A,
+        repo_id,
+        anchor_commit=a,
+        commits=[a, x],
+        target_branch_ref="refs/heads/work/replay",
+        expected_branch_tip_sha=work_tip,
+        keep_descendants=True,
+        mode="new_branch",
+        new_branch_name="replay-aborted",
+    )
+    assert paused_again["status"] == "paused"
+    aborted = service.continue_operation(USER_A, repo_id, "abort")
+    assert aborted["status"] == "done"
+    assert service.get_operation_state(USER_A, repo_id)["kind"] == "none"
+    assert _git(path, "rev-parse", "work/replay") == work_tip
+
+
+def test_cherry_pick_squash_exclude_anchor(tmp_path: Path) -> None:
+    path = make_repo(tmp_path / "repo")
+    server = create_server(USER_A)
+    repo = register(USER_A, server, path)
+    repo_id = repo["id"]
+
+    _git(path, "switch", "-c", "feature/exclude")
+    (path / "a.txt").write_text("a\n", encoding="utf-8")
+    _git(path, "add", "a.txt")
+    _git(path, "commit", "-m", "anchor commit")
+    anchor = _git(path, "rev-parse", "HEAD")
+    (path / "b.txt").write_text("b\n", encoding="utf-8")
+    _git(path, "add", "b.txt")
+    _git(path, "commit", "-m", "first added")
+    first = _git(path, "rev-parse", "HEAD")
+    (path / "c.txt").write_text("c\n", encoding="utf-8")
+    _git(path, "add", "c.txt")
+    _git(path, "commit", "-m", "second added")
+    second = _git(path, "rev-parse", "HEAD")
+    _git(path, "switch", "main")
+
+    result = service.apply_cherry_pick(
+        USER_A,
+        repo_id,
+        anchor_commit=anchor,
+        commits=[anchor, first, second],
+        target_branch_ref="refs/heads/feature/exclude",
+        expected_branch_tip_sha=second,
+        squash_mode="exclude",
+        squash_message="merged added only",
+        mode="new_branch",
+        new_branch_name="exclude-result",
+    )
+    assert result["status"] == "completed"
+    tip = result["result"]["newTip"]
+    assert _git(path, "rev-parse", "exclude-result~1") == anchor
+    assert _git(path, "log", "-1", "--format=%s", tip) == "merged added only"
+    assert _git(path, "show", "exclude-result~1:a.txt") == "a"
+    assert _git(path, "show", "exclude-result:b.txt") == "b"
+    assert _git(path, "show", "exclude-result:c.txt") == "c"
+
+    with pytest.raises(ToolboxError) as exc:
+        service.apply_cherry_pick(
+            USER_A,
+            repo_id,
+            anchor_commit=anchor,
+            commits=[first, anchor, second],
+            target_branch_ref="refs/heads/feature/exclude",
+            expected_branch_tip_sha=second,
+            squash_mode="exclude",
+            squash_message="invalid order",
+            mode="new_branch",
+            new_branch_name="exclude-bad-order",
+        )
+    assert exc.value.code == "INVALID_INPUT"
+
+
+def test_cherry_pick_unresolve_and_resolved_history_color(tmp_path: Path) -> None:
+    path = make_repo(tmp_path / "repo")
+    server = create_server(USER_A)
+    repo = register(USER_A, server, path)
+    repo_id = repo["id"]
+
+    (path / "README.md").write_text("main base\n", encoding="utf-8")
+    _git(path, "add", "README.md")
+    _git(path, "commit", "-m", "main base")
+    base = _git(path, "rev-parse", "HEAD")
+    initial = _git(path, "rev-parse", "HEAD~1")
+    _git(path, "switch", "-c", "conflict-history-src", initial)
+    (path / "README.md").write_text("source x\n", encoding="utf-8")
+    _git(path, "add", "README.md")
+    _git(path, "commit", "-m", "source x")
+    x = _git(path, "rev-parse", "HEAD")
+    (path / "README.md").write_text("source y\n", encoding="utf-8")
+    _git(path, "add", "README.md")
+    _git(path, "commit", "-m", "source y")
+    y = _git(path, "rev-parse", "HEAD")
+    _git(path, "switch", "main")
+
+    paused = service.apply_cherry_pick(
+        USER_A,
+        repo_id,
+        anchor_commit=base,
+        commits=[base, x, y],
+        target_branch_ref="refs/heads/main",
+        expected_branch_tip_sha=base,
+        mode="new_branch",
+        new_branch_name="restore-test",
+    )
+    assert paused["status"] == "paused"
+    service.resolve_conflict(USER_A, repo_id, "README.md", strategy="manual", content="resolved one\n")
+    state = service.get_operation_state(USER_A, repo_id)
+    assert state["cherryPick"]["steps"][1]["status"] == "resolved"
+    assert state["cherryPick"]["steps"][1]["resolvedConflictFiles"] == ["README.md"]
+    ranges = state["cherryPick"]["resolvedFileRanges"].get("README.md", [])
+    assert ranges and any(start <= 1 <= end for start, end in ranges)
+    assert state["cherryPick"]["steps"][1]["resolvedFileRanges"].get("README.md") == ranges
+    snapshot = service.get_cherry_pick_resolved_file(
+        USER_A, repo_id, step_key=f"pick:{x}", path="README.md"
+    )
+    assert snapshot["content"] == "resolved one\n"
+    assert snapshot["ranges"] == ranges
+
+    # Unresolve restores the file to conflicted state and removes resolved records.
+    restored = service.unresolve_conflict(USER_A, repo_id, "README.md")
+    assert any(item["path"] == "README.md" for item in restored["operation"]["conflicts"])
+    assert restored["operation"]["cherryPick"]["resolvedConflictFiles"] == []
+    assert restored["operation"]["cherryPick"]["steps"][1]["status"] == "conflict"
+    assert restored["operation"]["cherryPick"]["steps"][1]["resolvedConflictFiles"] == []
+    assert restored["operation"]["cherryPick"]["resolvedFileRanges"].get("README.md") in (None, [])
+    raw = service.get_conflict_file(USER_A, repo_id, "README.md")
+    assert "<<<<<<<" in raw["content"]
+    with pytest.raises(ToolboxError) as exc:
+        service.continue_operation(USER_A, repo_id, "continue")
+    assert exc.value.code == "GIT_CONFLICT"
+
+    service.resolve_conflict(USER_A, repo_id, "README.md", strategy="manual", content="resolved one\n")
+    second = service.continue_operation(USER_A, repo_id, "continue")
+    assert second["status"] == "paused"
+    next_state = service.get_operation_state(USER_A, repo_id)
+    assert next_state["cherryPick"]["steps"][1]["status"] == "done"
+    assert next_state["cherryPick"]["steps"][1]["resolvedConflictFiles"] == ["README.md"]
+    history_ranges = next_state["cherryPick"]["steps"][1]["resolvedFileRanges"].get("README.md", [])
+    assert history_ranges
+    history_snapshot = service.get_cherry_pick_resolved_file(
+        USER_A, repo_id, step_key=f"pick:{x}", path="README.md"
+    )
+    assert history_snapshot["content"] == "resolved one\n"
+    assert history_snapshot["ranges"] == history_ranges
+    assert next_state["cherryPick"]["steps"][2]["status"] == "conflict"
+    assert next_state["cherryPick"]["resolvedConflictFiles"] == []
+    service.resolve_conflict(USER_A, repo_id, "README.md", strategy="manual", content="resolved two\n")
+    done = service.continue_operation(USER_A, repo_id, "continue")
+    assert done["status"] == "completed"
+    assert _git(path, "show", "restore-test:README.md") == "resolved two"

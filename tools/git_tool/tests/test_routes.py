@@ -213,3 +213,96 @@ def test_terminal_commands_crud(client: TestClient) -> None:
     listed_after = client.get("/api/tools/git-tool/terminal-commands")
     assert all(item["id"] != command["id"] for item in listed_after.json()["commands"])
     assert client.delete(f"/api/tools/git-tool/terminal-commands/{command['id']}").status_code == 404
+
+
+def test_cherry_pick_context_search_and_apply_routes(client: TestClient, tmp_path: Path) -> None:
+    login = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+    assert login.status_code == 200
+    user = login.json()["user"]
+    admin = User(id=user["id"], username=user["username"], display_name=user["displayName"], role="admin")
+    server = ssh_server_service.create_server(
+        {
+            "name": "Cherry Server",
+            "host": "127.0.0.1",
+            "port": 22,
+            "sshUsername": "admin",
+            "authType": "password",
+            "sshPassword": "secret",
+            "privateKey": "",
+            "privateKeyPassphrase": "",
+            "isPublic": False,
+            "allowedUserIds": [],
+        },
+        admin,
+    )
+    repo_path = _make_repo(tmp_path / "cherry-route-repo")
+    created = client.post(
+        "/api/tools/git-tool/repositories",
+        json={"serverId": server["id"], "repoPath": str(repo_path), "name": "Cherry Route"},
+    )
+    assert created.status_code == 201, created.text
+    repo_id = created.json()["repository"]["id"]
+
+    subprocess.run(["git", "switch", "-c", "feature/pick"], cwd=repo_path, check=True, capture_output=True)
+    (repo_path / "pick.txt").write_text("from feature\n", encoding="utf-8")
+    subprocess.run(["git", "add", "pick.txt"], cwd=repo_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "feature pick commit"], cwd=repo_path, check=True, capture_output=True)
+    pick_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo_path, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    subprocess.run(["git", "switch", "main"], cwd=repo_path, check=True, capture_output=True)
+    (repo_path / "main.txt").write_text("from main\n", encoding="utf-8")
+    subprocess.run(["git", "add", "main.txt"], cwd=repo_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "main tip"], cwd=repo_path, check=True, capture_output=True)
+    main_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo_path, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    client.cookies.clear()
+    assert client.get(
+        f"/api/tools/git-tool/repositories/{repo_id}/cherry-pick/context",
+        params={"commit": main_sha},
+    ).status_code == 401
+    login = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+    assert login.status_code == 200
+
+    context = client.get(
+        f"/api/tools/git-tool/repositories/{repo_id}/cherry-pick/context",
+        params={"commit": pick_sha},
+    )
+    assert context.status_code == 200, context.text
+    body = context.json()
+    assert body["commit"]["sha"] == pick_sha
+    assert any(item["name"] == "feature/pick" for item in body["branches"])
+
+    ancestors = client.get(
+        f"/api/tools/git-tool/repositories/{repo_id}/cherry-pick/ancestors",
+        params={"commit": main_sha},
+    )
+    assert ancestors.status_code == 200, ancestors.text
+    assert main_sha in ancestors.json()["shas"]
+    assert pick_sha not in ancestors.json()["shas"]
+
+    search = client.get(
+        f"/api/tools/git-tool/repositories/{repo_id}/commits/search",
+        params={"q": "feature pick", "limit": 10},
+    )
+    assert search.status_code == 200, search.text
+    assert any(item["sha"] == pick_sha for item in search.json()["items"])
+
+    applied = client.post(
+        f"/api/tools/git-tool/repositories/{repo_id}/cherry-pick/apply",
+        json={
+            "anchorCommit": main_sha,
+            "commits": [main_sha, pick_sha],
+            "targetBranchRef": "refs/heads/main",
+            "expectedBranchTipSha": main_sha,
+            "mode": "new_branch",
+            "newBranchName": "feature/route-picked",
+        },
+    )
+    assert applied.status_code == 200, applied.text
+    result = applied.json()
+    assert result["status"] == "completed"
+    assert result["result"]["branchName"] == "feature/route-picked"
+    assert result["result"]["createdNewBranch"] is True

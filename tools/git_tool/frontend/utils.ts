@@ -30,15 +30,33 @@ export function encodePath(path: string): string {
     .join('/');
 }
 
+export function operationKindLabel(kind: OperationState['kind'] | string): string {
+  switch (kind) {
+    case 'merge':
+      return '合并';
+    case 'rebase':
+      return 'Rebase';
+    case 'cherry-pick':
+      return 'Cherry-pick';
+    case 'revert':
+      return 'Revert';
+    case 'commit-edit':
+      return '历史提交修改';
+    default:
+      return kind || 'Git 操作';
+  }
+}
+
 export function statusKind(status: RepoStatus, operation?: OperationState): {
   kind: 'success' | 'error' | 'working' | 'pending';
   label: string;
 } {
   if (operation?.inProgress) {
+    const opLabel = operationKindLabel(operation.kind);
     if (operation.conflictCount > 0) {
-      return { kind: 'error', label: `${operation.kind} 冲突中` };
+      return { kind: 'error', label: `${opLabel} 冲突中` };
     }
-    return { kind: 'pending', label: `${operation.kind} 进行中` };
+    return { kind: 'pending', label: `${opLabel} 进行中` };
   }
   if (status.conflictedCount > 0) return { kind: 'error', label: `冲突 ${status.conflictedCount}` };
   if (!status.clean) return { kind: 'pending', label: `变更 ${status.files.length}` };

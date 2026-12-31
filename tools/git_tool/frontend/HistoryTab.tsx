@@ -10,6 +10,7 @@ import {
   MoreHorizontal,
   RefreshCw,
   RotateCcw,
+  Search,
   Undo2,
 } from 'lucide-react';
 
@@ -18,6 +19,7 @@ import type { Branch, CommitDetail, CommitItem, OperationResult, Remote, Tag as 
 import { API, errorMessage, formatDate } from './utils';
 import { ConfirmModal, EmptyBlock, Modal, Spinner } from './ui';
 import { ResetModal } from './modals';
+import { CherryPickModal } from './CherryPickModal';
 
 const LANE_COLORS = ['#4f46e5', '#0ea5e9', '#f59e0b', '#10b981', '#ec4899', '#8b5cf6', '#ef4444', '#14b8a6'];
 const LANE_WIDTH = 14;
@@ -54,6 +56,9 @@ type GraphRow = {
   before: Array<string | null>;
   after: Array<string | null>;
   width: number;
+  isCurrent: boolean;
+  beforeCurrent: boolean[];
+  afterCurrent: boolean[];
 };
 
 type DiffSegment = { text: string; changed: boolean };
@@ -381,32 +386,50 @@ function buildSplitRows(model: DiffModel, expandedGaps: Record<string, boolean>)
   return rows;
 }
 
-function computeGraph(commits: CommitItem[]): GraphRow[] {
+function computeGraph(commits: CommitItem[], currentTipSha: string): GraphRow[] {
   const active: Array<string | null> = [];
+  const currentFlags: boolean[] = [];
   return commits.map((commit) => {
+    if (currentTipSha) {
+      for (let index = 0; index < active.length; index += 1) {
+        if (active[index] === currentTipSha) currentFlags[index] = true;
+      }
+    }
     const before = [...active];
+    const beforeCurrent = [...currentFlags];
     let lane = active.findIndex((sha) => sha === commit.sha);
     if (lane === -1) {
       lane = active.findIndex((sha) => sha === null);
       if (lane === -1) {
         lane = active.length;
         active.push(commit.sha);
+        currentFlags.push(false);
       } else {
         active[lane] = commit.sha;
+        currentFlags[lane] = false;
       }
     }
+    const isTipCommit =
+      (Boolean(currentTipSha) && commit.sha === currentTipSha) ||
+      commit.refs.some((ref) => ref.startsWith('HEAD ->') || ref === 'HEAD');
+    const isCurrent = Boolean(currentFlags[lane]) || isTipCommit;
+    if (isCurrent) currentFlags[lane] = true;
     const parentLanes: number[] = [];
     const parents = commit.parents;
     if (parents.length === 0) {
       active[lane] = null;
+      currentFlags[lane] = false;
     } else {
       const first = parents[0];
       const existing = active.findIndex((sha, index) => index !== lane && sha === first);
       if (existing !== -1) {
         active[lane] = null;
+        currentFlags[lane] = false;
+        if (isCurrent) currentFlags[existing] = true;
         parentLanes.push(existing);
       } else {
         active[lane] = first;
+        currentFlags[lane] = isCurrent;
         parentLanes.push(lane);
       }
       for (const parent of parents.slice(1)) {
@@ -416,23 +439,32 @@ function computeGraph(commits: CommitItem[]): GraphRow[] {
           if (target === -1) {
             target = active.length;
             active.push(parent);
+            currentFlags.push(false);
           } else {
             active[target] = parent;
+            currentFlags[target] = false;
           }
         }
         if (!parentLanes.includes(target)) parentLanes.push(target);
       }
     }
     const after = [...active];
-    while (after.length && after[after.length - 1] === null) after.pop();
-    while (active.length && active[active.length - 1] === null) active.pop();
+    const afterCurrent = [...currentFlags];
+    while (after.length && after[after.length - 1] === null) {
+      after.pop();
+      afterCurrent.pop();
+    }
+    while (active.length && active[active.length - 1] === null) {
+      active.pop();
+      currentFlags.pop();
+    }
     const width = Math.max(
       lane + 1,
       before.length,
       after.length,
       ...parentLanes.map((item) => item + 1),
     );
-    return { lane, parentLanes, before, after, width };
+    return { lane, parentLanes, before, after, width, isCurrent, beforeCurrent, afterCurrent };
   });
 }
 
@@ -443,21 +475,45 @@ function CommitGraph({ row }: { row: GraphRow }) {
   const cy = height / 2;
   const lines: ReactNode[] = [];
   const laneCount = Math.max(row.before.length, row.after.length);
+  const beforeIsCurrent = (index: number) => Boolean(row.beforeCurrent?.[index]);
+  const afterIsCurrent = (index: number) => Boolean(row.afterCurrent?.[index]);
   for (let index = 0; index < laneCount; index += 1) {
     if (index === row.lane) continue;
     const before = row.before[index];
     const after = row.after[index];
     const color = LANE_COLORS[index % LANE_COLORS.length];
+    const emphasized = beforeIsCurrent(index) || afterIsCurrent(index);
     if (before && after && before === after) {
       lines.push(
-        <line key={`through-${index}`} x1={cx(index)} y1={0} x2={cx(index)} y2={height} stroke={color} strokeWidth={2} strokeOpacity={0.5} />,
+        <line
+          key={`through-${index}`}
+          x1={cx(index)}
+          y1={0}
+          x2={cx(index)}
+          y2={height}
+          stroke={color}
+          strokeWidth={emphasized ? 4 : 2}
+          strokeOpacity={emphasized ? 0.95 : 0.5}
+          strokeLinecap="round"
+        />,
       );
     } else if (before) {
       lines.push(
-        <line key={`end-${index}`} x1={cx(index)} y1={0} x2={cx(index)} y2={cy} stroke={color} strokeWidth={2} strokeOpacity={0.5} />,
+        <line
+          key={`end-${index}`}
+          x1={cx(index)}
+          y1={0}
+          x2={cx(index)}
+          y2={cy}
+          stroke={color}
+          strokeWidth={emphasized ? 4 : 2}
+          strokeOpacity={emphasized ? 0.95 : 0.5}
+          strokeLinecap="round"
+        />,
       );
     }
   }
+  const incomingCurrent = row.isCurrent || beforeIsCurrent(row.lane);
   if (row.before[row.lane]) {
     lines.push(
       <line
@@ -467,12 +523,14 @@ function CommitGraph({ row }: { row: GraphRow }) {
         x2={cx(row.lane)}
         y2={cy}
         stroke={LANE_COLORS[row.lane % LANE_COLORS.length]}
-        strokeWidth={2}
-        strokeOpacity={0.75}
+        strokeWidth={incomingCurrent ? 4 : 2}
+        strokeOpacity={incomingCurrent ? 0.95 : 0.75}
+        strokeLinecap="round"
       />,
     );
   }
   row.parentLanes.forEach((parentLane, index) => {
+    const emphasized = row.isCurrent && index === 0;
     lines.push(
       <line
         key={`parent-${parentLane}-${index}`}
@@ -481,21 +539,22 @@ function CommitGraph({ row }: { row: GraphRow }) {
         x2={cx(parentLane)}
         y2={height}
         stroke={LANE_COLORS[parentLane % LANE_COLORS.length]}
-        strokeWidth={2}
-        strokeOpacity={0.8}
+        strokeWidth={emphasized ? 4 : 2}
+        strokeOpacity={emphasized ? 0.95 : 0.8}
+        strokeLinecap="round"
       />,
     );
   });
   return (
-    <svg className="gt-graph-svg" width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-hidden="true">
+    <svg className={`gt-graph-svg${row.isCurrent ? ' is-current-branch' : ''}`} width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-hidden="true">
       {lines}
       <circle
         cx={cx(row.lane)}
         cy={cy}
-        r={row.parentLanes.length > 1 ? 5.5 : 4.5}
+        r={row.parentLanes.length > 1 ? (row.isCurrent ? 6.5 : 5.5) : row.isCurrent ? 5.5 : 4.5}
         fill={LANE_COLORS[row.lane % LANE_COLORS.length]}
         stroke="#fff"
-        strokeWidth={1.5}
+        strokeWidth={row.isCurrent ? 2 : 1.5}
       />
     </svg>
   );
@@ -589,6 +648,7 @@ export function HistoryTab({
   notify: (text: string, error?: boolean) => void;
 }) {
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerSearch, setPickerSearch] = useState('');
   const [draftRefs, setDraftRefs] = useState<string[]>([]);
   const [selectedRefs, setSelectedRefs] = useState<string[]>([]);
   const [page, setPage] = useState(1);
@@ -609,7 +669,7 @@ export function HistoryTab({
   const [fileDiffMode, setFileDiffMode] = useState<DiffViewMode>(() => readDiffModeCookie());
   const [fileDiffLoading, setFileDiffLoading] = useState(false);
   const [fileDiffError, setFileDiffError] = useState('');
-  const [confirmPick, setConfirmPick] = useState<string[] | null>(null);
+  const [cherryPickTarget, setCherryPickTarget] = useState<string | null>(null);
   const [confirmRevert, setConfirmRevert] = useState<string | null>(null);
   const [resetOpen, setResetOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -714,7 +774,10 @@ export function HistoryTab({
       });
   }, [repoId, selectedSha, reloadTick]);
 
-  const graphRows = useMemo(() => computeGraph(commits), [commits]);
+  const graphRows = useMemo(
+    () => computeGraph(commits, currentBranch?.fullSha || ''),
+    [commits, currentBranch?.fullSha],
+  );
   const diffModel = useMemo(
     () => buildDiffModel(fileDiffText, fileDiffOldContent, fileDiffNewContent),
     [fileDiffText, fileDiffOldContent, fileDiffNewContent],
@@ -786,6 +849,7 @@ export function HistoryTab({
   }
 
   function openPicker() {
+    setPickerSearch('');
     setDraftRefs(selectedRefs.length ? selectedRefs : defaultRefsFor(branches));
     setPickerOpen(true);
   }
@@ -871,20 +935,6 @@ export function HistoryTab({
     notify(ok ? `${label}已复制` : '复制失败，请手动复制', !ok);
   }
 
-  async function doCherryPick(shas: string[]) {
-    setBusy(true);
-    try {
-      const result = await apiPost<OperationResult>(`${API}/repositories/${repoId}/cherry-pick`, { commits: shas });
-      setConfirmPick(null);
-      await afterMutation(result.status === 'conflict' ? 'Cherry-pick 遇到冲突，请解决冲突。' : 'Cherry-pick 已完成。', result);
-    } catch (exc) {
-      notify(errorMessage(exc), true);
-      setConfirmPick(null);
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function doRevert(sha: string) {
     setBusy(true);
     try {
@@ -900,6 +950,62 @@ export function HistoryTab({
   }
 
   const branchGroups = useMemo(() => buildBranchGroups(branches, remotes), [branches, remotes]);
+  const normalizedPickerSearch = pickerSearch.trim().toLowerCase();
+  const pickerCurrentMatches = useMemo(() => {
+    if (!normalizedPickerSearch) return true;
+    const text = [
+      '当前分支',
+      '自动跟随',
+      currentBranch?.name,
+      currentBranch?.fullRef,
+      currentBranch?.sha,
+      currentBranch?.subject,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    return text.includes(normalizedPickerSearch);
+  }, [normalizedPickerSearch, currentBranch]);
+  const pickerUpstreamMatches = useMemo(() => {
+    if (!normalizedPickerSearch) return true;
+    const text = [
+      '当前分支的跟踪分支',
+      '跟踪分支',
+      '自动跟随',
+      '未设置跟踪分支',
+      upstreamBranch?.name,
+      upstreamBranch?.fullRef,
+      upstreamName,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    return text.includes(normalizedPickerSearch);
+  }, [normalizedPickerSearch, upstreamBranch, upstreamName]);
+  const filteredBranchGroups = useMemo(() => {
+    if (!normalizedPickerSearch) return branchGroups;
+    return branchGroups.filter((group) => {
+      const text = [
+        group.name,
+        group.local?.name,
+        group.local?.fullRef,
+        group.local?.sha,
+        group.local?.subject,
+        group.local?.upstream,
+        ...group.remotes.flatMap((remote) => [
+          remote.name,
+          remote.fullRef,
+          remote.sha,
+          remote.subject,
+          remote.upstream,
+        ]),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return text.includes(normalizedPickerSearch);
+    });
+  }, [branchGroups, normalizedPickerSearch]);
 
   return (
     <div className="gt-history">
@@ -951,7 +1057,7 @@ export function HistoryTab({
                       onClick={() => setSelectedSha(commit.sha)}
                     >
                       <span className="gt-timeline-graph">
-                        <CommitGraph row={graphRows[index] || { lane: 0, parentLanes: [], before: [], after: [], width: 1 }} />
+                        <CommitGraph row={graphRows[index] || { lane: 0, parentLanes: [], before: [], after: [], width: 1, isCurrent: false, beforeCurrent: [], afterCurrent: [] }} />
                       </span>
                       <span className="gt-timeline-card">
                         <span className="gt-timeline-title">
@@ -1000,6 +1106,13 @@ export function HistoryTab({
             </div>
             {detail && (
               <div className="gt-row-actions">
+                <button
+                  className="gt-btn gt-btn-secondary gt-btn-sm"
+                  type="button"
+                  onClick={() => setCherryPickTarget(detail.sha)}
+                >
+                  <GitBranch size={14} />Cherry-pick
+                </button>
                 <button className="gt-btn gt-btn-secondary gt-btn-sm" type="button" onClick={() => setActionsOpen(true)}>
                   <MoreHorizontal size={14} />提交操作
                 </button>
@@ -1124,39 +1237,59 @@ export function HistoryTab({
             </>
           }
         >
+          <label className="gt-field">
+            <span>搜索分支</span>
+            <span className="gt-search-input">
+              <Search size={14} />
+              <input
+                className="gt-input"
+                value={pickerSearch}
+                maxLength={200}
+                placeholder="输入分支名、远端名、提交信息或哈希"
+                aria-label="搜索分支"
+                onChange={(event) => setPickerSearch(event.target.value)}
+              />
+            </span>
+          </label>
           <section className="gt-picker-section">
             <h4>选择分支（可多选）</h4>
             <div className="gt-picker-list">
-              <label className="gt-picker-option is-dynamic">
-                <input
-                  type="checkbox"
-                  checked={draftRefs.includes(CURRENT_REF_TOKEN)}
-                  onChange={() => toggleDraftGroup([CURRENT_REF_TOKEN])}
-                />
-                <span className="gt-picker-option-body">
-                  <strong>当前分支</strong>
-                  <span className="gt-badge gt-badge-success">自动跟随</span>
-                  <small>
-                    当前：{currentBranch ? currentBranch.name : 'detached HEAD'}；切换当前分支后时间线会自动切换到新分支
-                  </small>
-                </span>
-              </label>
-              <label className="gt-picker-option is-dynamic">
-                <input
-                  type="checkbox"
-                  checked={draftRefs.includes(UPSTREAM_REF_TOKEN)}
-                  onChange={() => toggleDraftGroup([UPSTREAM_REF_TOKEN])}
-                />
-                <span className="gt-picker-option-body">
-                  <strong>当前分支的跟踪分支</strong>
-                  <span className="gt-badge gt-badge-working">自动跟随</span>
-                  <small>
-                    {upstreamRef ? `当前跟踪：${upstreamBranch?.name || upstreamName}` : '当前分支未设置跟踪分支'}
-                  </small>
-                </span>
-              </label>
-              <div className="gt-picker-divider" />
-              {branchGroups.map((group) => {
+              {pickerCurrentMatches && (
+                <label className="gt-picker-option is-dynamic">
+                  <input
+                    type="checkbox"
+                    checked={draftRefs.includes(CURRENT_REF_TOKEN)}
+                    onChange={() => toggleDraftGroup([CURRENT_REF_TOKEN])}
+                  />
+                  <span className="gt-picker-option-body">
+                    <strong>当前分支</strong>
+                    <span className="gt-badge gt-badge-success">自动跟随</span>
+                    <small>
+                      当前：{currentBranch ? currentBranch.name : 'detached HEAD'}；切换当前分支后时间线会自动切换到新分支
+                    </small>
+                  </span>
+                </label>
+              )}
+              {pickerUpstreamMatches && (
+                <label className="gt-picker-option is-dynamic">
+                  <input
+                    type="checkbox"
+                    checked={draftRefs.includes(UPSTREAM_REF_TOKEN)}
+                    onChange={() => toggleDraftGroup([UPSTREAM_REF_TOKEN])}
+                  />
+                  <span className="gt-picker-option-body">
+                    <strong>当前分支的跟踪分支</strong>
+                    <span className="gt-badge gt-badge-working">自动跟随</span>
+                    <small>
+                      {upstreamRef ? `当前跟踪：${upstreamBranch?.name || upstreamName}` : '当前分支未设置跟踪分支'}
+                    </small>
+                  </span>
+                </label>
+              )}
+              {(pickerCurrentMatches || pickerUpstreamMatches) && filteredBranchGroups.length > 0 && (
+                <div className="gt-picker-divider" />
+              )}
+              {filteredBranchGroups.map((group) => {
                 const displayBranch = group.local || group.remotes[0];
                 if (!displayBranch) return null;
                 const checked = group.refs.some((ref) => draftRefs.includes(ref));
@@ -1181,6 +1314,9 @@ export function HistoryTab({
                   </label>
                 );
               })}
+              {!pickerCurrentMatches && !pickerUpstreamMatches && filteredBranchGroups.length === 0 && (
+                <div className="gt-picker-empty">没有匹配的分支</div>
+              )}
             </div>
           </section>
         </Modal>
@@ -1199,11 +1335,11 @@ export function HistoryTab({
               className="gt-action-item"
               onClick={() => {
                 setActionsOpen(false);
-                setConfirmPick([detail.sha]);
+                setCherryPickTarget(detail.sha);
               }}
             >
               <GitBranch size={16} />
-              <span><strong>Cherry-pick 此提交</strong><small>将当前提交应用到当前分支</small></span>
+              <span><strong>Cherry-pick…</strong><small>搜索多个提交、调整顺序、合并并选择分支处理方式</small></span>
             </button>
             <button
               type="button"
@@ -1415,16 +1551,17 @@ export function HistoryTab({
         </Modal>
       )}
 
-      {confirmPick && (
-        <ConfirmModal
-          title="Cherry-pick 提交"
-          description="将在当前分支应用所选提交；若遇到冲突会暂停并进入冲突解决流程。"
-          target={confirmPick.map((sha) => sha.slice(0, 10)).join(', ')}
-          confirmLabel="执行 Cherry-pick"
-          busy={busy}
-          danger={false}
-          onClose={() => setConfirmPick(null)}
-          onConfirm={() => void doCherryPick(confirmPick)}
+      {cherryPickTarget && (
+        <CherryPickModal
+          repoId={repoId}
+          anchorCommit={cherryPickTarget}
+          onClose={() => setCherryPickTarget(null)}
+          onRefresh={async () => {
+            await onRefresh();
+            setReloadTick((value) => value + 1);
+          }}
+          onOpenConflicts={onOpenConflicts}
+          notify={notify}
         />
       )}
       {confirmRevert && (

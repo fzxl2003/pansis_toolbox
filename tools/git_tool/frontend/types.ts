@@ -73,6 +73,64 @@ export type OperationState = {
     mode: string;
     newBranchName: string;
   };
+  cherryPick?: {
+    targetBranchName: string;
+    anchorSha: string;
+    mode: string;
+    newBranchName: string;
+    phase: 'pick' | 'replay' | string;
+    squash: boolean;
+    squashMode?: 'none' | 'include' | 'exclude';
+    keepDescendants: boolean;
+    selectedCount: number;
+    pendingCount: number;
+    handledCount: number;
+    currentStep: number;
+    currentCommitSha: string;
+    descendantCount: number;
+    resolvedConflictFiles?: string[];
+    resolvedFileRanges?: Record<string, number[][]>;
+    steps?: Array<{
+      sha: string;
+      shortSha: string;
+      subject: string;
+      author: string;
+      date: string;
+      phase: 'pick' | 'replay' | string;
+      status: 'done' | 'pending' | 'conflict' | 'resolved' | string;
+      resolvedConflictFiles?: string[];
+      resolvedFileRanges?: Record<string, number[][]>;
+    }>;
+  };
+};
+
+export type CherryPickBranchOption = {
+  name: string;
+  fullRef: string;
+  current: boolean;
+  tipSha: string;
+  upstream: string;
+  isTip: boolean;
+  descendantCount: number;
+};
+
+export type CherryPickContext = {
+  commit: {
+    sha: string;
+    shortSha: string;
+    author: string;
+    authorEmail: string;
+    date: string;
+    parents: string[];
+    subject: string;
+    message: string;
+  };
+  label: string;
+  parentSha: string;
+  branches: CherryPickBranchOption[];
+  defaultTargetRef: string;
+  currentBranch: string;
+  worktreeClean: boolean;
 };
 
 export type Remote = { name: string; fetchUrl: string; pushUrl: string };

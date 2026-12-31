@@ -94,6 +94,11 @@ class SSHConnectionPool:
         self.idle_ttl_seconds = max(30, int(idle_ttl_seconds))
         self._client_factory = client_factory
         self._entries: dict[tuple[str, str, str, int, str, str], list[_PoolEntry]] = {}
+        # Number of connections currently being established per pool key.
+        # Connection setup must never run while holding ``_pool_lock``:
+        # a single unreachable host would otherwise block every other tool's
+        # SSH operations for the whole connect timeout.
+        self._pending: dict[tuple[str, str, str, int, str, str], int] = {}
         self._pool_lock = threading.Lock()
         self._last_cleanup = 0.0
 
@@ -101,6 +106,8 @@ class SSHConnectionPool:
         self._cleanup_idle_if_due()
         key = spec.pool_key
         while True:
+            wait_entry: _PoolEntry | None = None
+            connect_needed = False
             with self._pool_lock:
                 entries = self._entries.setdefault(key, [])
                 for entry in list(entries):
@@ -111,19 +118,60 @@ class SSHConnectionPool:
                     if entry.lock.acquire(blocking=False):
                         entry.last_used = time.monotonic()
                         return SSHClientLease(self, key, entry)
-                if len(entries) < self.max_clients_per_key:
-                    entry = _PoolEntry(client=self._connect(spec))
-                    entry.lock.acquire()
-                    entries.append(entry)
-                    return SSHClientLease(self, key, entry)
-                wait_entry = entries[0]
-            wait_entry.lock.acquire()
+                pending = self._pending.get(key, 0)
+                if len(entries) + pending < self.max_clients_per_key:
+                    self._pending[key] = pending + 1
+                    connect_needed = True
+                elif entries:
+                    wait_entry = entries[0]
+            if connect_needed:
+                try:
+                    client = self._connect(spec)
+                except BaseException:
+                    with self._pool_lock:
+                        pending = self._pending.get(key, 1) - 1
+                        if pending <= 0:
+                            self._pending.pop(key, None)
+                        else:
+                            self._pending[key] = pending
+                    raise
+                with self._pool_lock:
+                    pending = self._pending.get(key, 1) - 1
+                    if pending <= 0:
+                        self._pending.pop(key, None)
+                    else:
+                        self._pending[key] = pending
+                    entries = self._entries.setdefault(key, [])
+                    if len(entries) < self.max_clients_per_key:
+                        entry = _PoolEntry(client=client)
+                        entry.lock.acquire()
+                        entries.append(entry)
+                        return SSHClientLease(self, key, entry)
+                    # Another caller filled the slot while we connected.
+                    _close_client(client)
+                continue
+            if wait_entry is None:
+                # Another request is currently connecting; retry shortly.
+                time.sleep(0.05)
+                continue
+            if not wait_entry.lock.acquire(timeout=35):
+                raise ToolboxError(
+                    "SSH_POOL_BUSY",
+                    "SSH 连接池繁忙（可能存在其他长耗时操作），请稍后重试",
+                    status_code=503,
+                    tool_id=spec.tool_id,
+                )
             with self._pool_lock:
                 if wait_entry not in self._entries.get(key, []):
                     wait_entry.lock.release()
                     continue
                 if not _client_is_active(wait_entry.client):
-                    self._entries[key].remove(wait_entry)
+                    try:
+                        self._entries[key].remove(wait_entry)
+                    except ValueError:
+                        pass
+                    if not self._entries.get(key):
+                        self._entries.pop(key, None)
                     wait_entry.lock.release()
                     _close_client(wait_entry.client)
                     continue

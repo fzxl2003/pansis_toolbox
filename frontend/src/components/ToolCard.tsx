@@ -1,4 +1,4 @@
-import { Compass, FileText, Notebook, Server, Wrench } from 'lucide-react';
+import { Compass, FileText, GitBranch, Notebook, Server, Wrench } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { Link } from 'react-router-dom';
 
@@ -6,6 +6,7 @@ import type { ToolIcon, ToolManifest } from '../api/tools';
 
 const lucideIcons: Record<string, LucideIcon> = {
   compass: Compass,
+  'git-branch': GitBranch,
   notebook: Notebook,
   server: Server,
   text: FileText,

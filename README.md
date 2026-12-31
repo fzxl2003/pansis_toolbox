@@ -29,6 +29,7 @@ storage/          本地数据库、上传文件和用户工具数据
 | `service_navigator`  | 服务导航           | `network` | `/api/tools/service-navigator`  | 无                             |
 | `web_proxy`          | 网页代理           | `network` | `/web-proxy`                    | 内置 Rammerhead Node sidecar   |
 | `git_blog`           | Git 博客           | `text`    | `/api/tools/git-blog`           | Git、Node Markdown renderer    |
+| `git_tool`           | Git 工作台         | `ops`     | `/api/tools/git-tool`           | 远端服务器需安装 Git           |
 
 ## 本地环境配置
 

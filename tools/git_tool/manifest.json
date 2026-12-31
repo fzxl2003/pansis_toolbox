@@ -1,0 +1,28 @@
+{
+  "id": "git_tool",
+  "name": "Git 工作台",
+  "description": "通过平台 SSH 服务器管理远程 Git 仓库：状态与差异、提交、分支、同步远端、交互式 rebase、cherry-pick 与冲突解决。",
+  "enabled": true,
+  "category": "ops",
+  "icon": {
+    "type": "lucide",
+    "name": "git-branch"
+  },
+  "displayMode": "standard",
+  "entry": {
+    "frontend": "frontend/index.tsx",
+    "backend": "backend/router.py"
+  },
+  "api": {
+    "prefix": "/api/tools/git-tool"
+  },
+  "widgets": [],
+  "dependencies": {},
+  "permissions": {
+    "filesystem": true,
+    "network": true,
+    "longRunningTask": false,
+    "userData": true
+  },
+  "dependsOn": []
+}

@@ -32,6 +32,14 @@ export async function apiPut<T>(path: string, body: unknown): Promise<T> {
   });
 }
 
+export async function apiPatch<T>(path: string, body: unknown): Promise<T> {
+  return requestJson<T>(path, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
 export async function apiDelete<T = unknown>(path: string, body?: unknown): Promise<T> {
   const init: RequestInit = { method: 'DELETE' };
   if (body !== undefined) {

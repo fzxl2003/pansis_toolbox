@@ -203,6 +203,8 @@ export function SettingsModal({
   const [remoteError, setRemoteError] = useState('');
   const [newRemoteName, setNewRemoteName] = useState('');
   const [newRemoteUrl, setNewRemoteUrl] = useState('');
+  const [addRemoteOpen, setAddRemoteOpen] = useState(false);
+  const [newRemoteError, setNewRemoteError] = useState('');
   const [editRemoteName, setEditRemoteName] = useState('');
   const [editRemoteUrl, setEditRemoteUrl] = useState('');
   const [deleteRemoteTarget, setDeleteRemoteTarget] = useState<string | null>(null);
@@ -232,6 +234,22 @@ export function SettingsModal({
     onRemotesChanged?.();
   }
 
+  function handleSettingsClose() {
+    if (addRemoteOpen) {
+      closeAddRemote();
+      return;
+    }
+    if (deleteRemoteTarget) {
+      if (!remoteBusy) setDeleteRemoteTarget(null);
+      return;
+    }
+    if (keyPickerOpen) {
+      setKeyPickerOpen(false);
+      return;
+    }
+    onClose();
+  }
+
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     setBusy(true);
@@ -253,10 +271,24 @@ export function SettingsModal({
     }
   }
 
+  function openAddRemote() {
+    setNewRemoteName('');
+    setNewRemoteUrl('');
+    setNewRemoteError('');
+    setAddRemoteOpen(true);
+  }
+
+  function closeAddRemote() {
+    if (remoteBusy) return;
+    setAddRemoteOpen(false);
+    setNewRemoteError('');
+  }
+
   async function addRemote(event: React.FormEvent) {
     event.preventDefault();
     if (!newRemoteName.trim() || !newRemoteUrl.trim()) return;
     setRemoteBusy(true);
+    setNewRemoteError('');
     try {
       const result = await apiPost<{ remotes: Remote[] }>(`${API}/repositories/${repo.id}/remotes`, {
         name: newRemoteName.trim(),
@@ -265,9 +297,10 @@ export function SettingsModal({
       applyRemotes(result.remotes);
       setNewRemoteName('');
       setNewRemoteUrl('');
+      setAddRemoteOpen(false);
       notify('已添加远端。');
     } catch (exc) {
-      notify(errorMessage(exc), true);
+      setNewRemoteError(errorMessage(exc));
     } finally {
       setRemoteBusy(false);
     }
@@ -310,10 +343,10 @@ export function SettingsModal({
     <Modal
       title="仓库设置"
       eyebrow="REPOSITORY SETTINGS"
-      onClose={onClose}
+      onClose={handleSettingsClose}
       footer={
         <>
-          <button className="gt-btn gt-btn-ghost" type="button" onClick={onClose}>取消</button>
+          <button className="gt-btn gt-btn-ghost" type="button" onClick={handleSettingsClose}>取消</button>
           <span className="gt-flex-grow" />
           <button className="gt-btn gt-btn-primary" type="submit" form="gt-settings-form" disabled={busy}>
             {busy && <Loader2 size={14} className="gt-spin" />}保存
@@ -363,12 +396,15 @@ export function SettingsModal({
             <h4>远端仓库</h4>
             <p>管理该仓库配置的远端。远程认证优先使用关联的 Deploy Key，未关联时使用服务器自带密钥。</p>
           </div>
+          <button className="gt-btn gt-btn-secondary gt-btn-sm" type="button" onClick={openAddRemote}>
+            <Plus size={14} />添加远端
+          </button>
         </header>
         {remoteError && <div className="gt-alert error" role="alert">{remoteError}</div>}
         {remotesLoading ? (
           <Spinner label="正在加载远端…" />
         ) : remotes.length === 0 ? (
-          <div className="gt-ref-empty">还没有远端，在下方添加一个 SSH 远端地址。</div>
+          <div className="gt-ref-empty">还没有远端，点击右上角「添加远端」添加一个 SSH 远端地址。</div>
         ) : (
           <div className="gt-remote-manager-list">
             {remotes.map((remote) => (
@@ -422,23 +458,6 @@ export function SettingsModal({
             ))}
           </div>
         )}
-        <form className="gt-remote-add-form" onSubmit={addRemote}>
-          <div className="gt-form-grid">
-            <label className="gt-field">
-              <span>远端名称</span>
-              <input className="gt-input" value={newRemoteName} placeholder="origin" onChange={(event) => setNewRemoteName(event.target.value)} />
-            </label>
-            <label className="gt-field">
-              <span>SSH 地址</span>
-              <input className="gt-input" value={newRemoteUrl} placeholder="git@github.com:owner/repo.git" onChange={(event) => setNewRemoteUrl(event.target.value)} />
-            </label>
-            <div className="gt-full-col gt-form-actions-right">
-              <button className="gt-btn gt-btn-secondary" type="submit" disabled={remoteBusy || !newRemoteName.trim() || !newRemoteUrl.trim()}>
-                {remoteBusy ? <Loader2 size={14} className="gt-spin" /> : <Plus size={14} />}添加远端
-              </button>
-            </div>
-          </div>
-        </form>
         {deleteRemoteTarget && (
           <ConfirmModal
             nested
@@ -450,6 +469,53 @@ export function SettingsModal({
             onClose={() => setDeleteRemoteTarget(null)}
             onConfirm={() => void deleteRemote(deleteRemoteTarget)}
           />
+        )}
+        {addRemoteOpen && (
+          <Modal
+            nested
+            title="添加远端"
+            eyebrow="ADD REMOTE"
+            size="compact"
+            onClose={closeAddRemote}
+            footer={
+              <>
+                <button className="gt-btn gt-btn-ghost" type="button" disabled={remoteBusy} onClick={closeAddRemote}>取消</button>
+                <span className="gt-flex-grow" />
+                <button
+                  className="gt-btn gt-btn-primary"
+                  type="submit"
+                  form="gt-remote-add-form"
+                  disabled={remoteBusy || !newRemoteName.trim() || !newRemoteUrl.trim()}
+                >
+                  {remoteBusy ? <Loader2 size={14} className="gt-spin" /> : <Plus size={14} />}
+                  添加远端
+                </button>
+              </>
+            }
+          >
+            {newRemoteError && <div className="gt-alert error" role="alert">{newRemoteError}</div>}
+            <form id="gt-remote-add-form" className="gt-form-grid" onSubmit={addRemote}>
+              <label className="gt-field">
+                <span>远端名称</span>
+                <input
+                  className="gt-input"
+                  value={newRemoteName}
+                  placeholder="origin"
+                  autoFocus
+                  onChange={(event) => setNewRemoteName(event.target.value)}
+                />
+              </label>
+              <label className="gt-field">
+                <span>SSH 地址</span>
+                <input
+                  className="gt-input"
+                  value={newRemoteUrl}
+                  placeholder="git@example.com:owner/repo.git"
+                  onChange={(event) => setNewRemoteUrl(event.target.value)}
+                />
+              </label>
+            </form>
+          </Modal>
         )}
       </section>
     </Modal>
@@ -591,7 +657,7 @@ export function StashesModal({
     setBusy(true);
     try {
       await apiPost(`${API}/repositories/${repoId}/stashes/${index}/${pop ? 'pop' : 'apply'}`, {});
-      notify(pop ? '已 pop stash。' : '已 apply stash。');
+      notify(pop ? '已恢复并删除该 Stash。' : '已恢复该 Stash（记录保留）。');
       await load();
       await onDone();
     } catch (exc) {
@@ -639,8 +705,24 @@ export function StashesModal({
                 <small>{item.ref} · {formatDate(item.date)}</small>
               </div>
               <div className="gt-row-actions">
-                <button className="gt-btn gt-btn-secondary gt-btn-sm" type="button" disabled={busy} onClick={() => void apply(item.index, false)}>应用</button>
-                <button className="gt-btn gt-btn-secondary gt-btn-sm" type="button" disabled={busy} onClick={() => void apply(item.index, true)}>Pop</button>
+                <button
+                  className="gt-btn gt-btn-secondary gt-btn-sm"
+                  type="button"
+                  title="将改动恢复到工作区，并保留这条 Stash 记录"
+                  disabled={busy}
+                  onClick={() => void apply(item.index, false)}
+                >
+                  恢复（保留）
+                </button>
+                <button
+                  className="gt-btn gt-btn-secondary gt-btn-sm"
+                  type="button"
+                  title="将改动恢复到工作区，并从 Stash 列表删除这条记录"
+                  disabled={busy}
+                  onClick={() => void apply(item.index, true)}
+                >
+                  恢复并删除
+                </button>
                 <button className="gt-icon-btn gt-danger" type="button" aria-label="删除 stash" onClick={() => setDropIndex(item.index)}>
                   <Trash2 size={15} />
                 </button>

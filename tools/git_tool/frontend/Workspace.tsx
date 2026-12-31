@@ -21,7 +21,7 @@ import { BranchManagerModal, type BranchManagerMode } from './BranchManagerModal
 import { FilesTab } from './FilesTab';
 import { TerminalTab } from './TerminalTab';
 import { LogsTab } from './LogsTab';
-import { Modal } from './ui';
+import { ConfirmModal, Modal } from './ui';
 
 const TABS: Array<{ key: TabKey; label: string }> = [
   { key: 'changes', label: '变更' },
@@ -54,6 +54,8 @@ export function RepoWorkspace({
   const [logsOpen, setLogsOpen] = useState(false);
   const [managerMode, setManagerMode] = useState<BranchManagerMode | null>(null);
   const [manageVersion, setManageVersion] = useState(0);
+  const [filesDirty, setFilesDirty] = useState(false);
+  const [pendingLeave, setPendingLeave] = useState<null | { kind: 'tab'; tab: TabKey } | { kind: 'back' }>(null);
 
   const loadOverview = useCallback(async () => {
     try {
@@ -74,6 +76,8 @@ export function RepoWorkspace({
     setConflictsOpen(false);
     setLogsOpen(false);
     setManagerMode(null);
+    setFilesDirty(false);
+    setPendingLeave(null);
     void loadOverview();
   }, [repo.id, loadOverview]);
 
@@ -105,6 +109,32 @@ export function RepoWorkspace({
   const { status, operation, head } = overview;
   const badge = statusKind(status, operation);
 
+  function handleTabChange(next: TabKey) {
+    if (next === tab) return;
+    if (tab === 'files' && filesDirty) {
+      setPendingLeave({ kind: 'tab', tab: next });
+      return;
+    }
+    setTab(next);
+  }
+
+  function handleBack() {
+    if (filesDirty) {
+      setPendingLeave({ kind: 'back' });
+      return;
+    }
+    onBack();
+  }
+
+  function confirmLeave() {
+    const pending = pendingLeave;
+    setPendingLeave(null);
+    setFilesDirty(false);
+    if (!pending) return;
+    if (pending.kind === 'tab') setTab(pending.tab);
+    else onBack();
+  }
+
   return (
     <div className="gt-workspace">
       <header className="gt-repo-header">
@@ -114,7 +144,7 @@ export function RepoWorkspace({
             type="button"
             aria-label="返回仓库列表"
             title="返回仓库列表"
-            onClick={onBack}
+            onClick={handleBack}
           >
             <ArrowLeft size={17} />
           </button>
@@ -186,7 +216,7 @@ export function RepoWorkspace({
               role="tab"
               aria-selected={tab === item.key}
               className={tab === item.key ? 'is-active' : ''}
-              onClick={() => setTab(item.key)}
+              onClick={() => handleTabChange(item.key)}
             >
               {item.label}
               {item.key === 'changes' && status.files.length > 0 && <span>{status.files.length}</span>}
@@ -245,6 +275,7 @@ export function RepoWorkspace({
             onRefresh={loadOverview}
             onOpenConflicts={() => setConflictsOpen(true)}
             notify={notify}
+            onDirtyChange={setFilesDirty}
           />
         )}
         {tab === 'terminal' && (
@@ -281,6 +312,16 @@ export function RepoWorkspace({
           onRefresh={loadOverview}
           onClose={() => setConflictsOpen(false)}
           notify={notify}
+        />
+      )}
+      {pendingLeave && (
+        <ConfirmModal
+          title="存在未提交的草稿修改"
+          description="文件页中存在仅保存在当前页面内的草稿修改或未保存编辑，离开后这些内容会丢失。"
+          target={pendingLeave.kind === 'tab' ? `切换到「${TABS.find((item) => item.key === pendingLeave.tab)?.label || ''}」` : '返回仓库列表'}
+          confirmLabel="放弃修改并离开"
+          onClose={() => setPendingLeave(null)}
+          onConfirm={confirmLeave}
         />
       )}
 

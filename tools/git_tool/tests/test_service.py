@@ -528,10 +528,22 @@ def test_commit_files_to_other_branch_without_switching(tmp_path: Path) -> None:
             repo_id,
             branch_ref=current["fullRef"],
             base_sha=current["fullSha"],
-            message="should be rejected",
+            message="dirty worktree should be rejected",
             files=[{"path": "README.md", "content": "nope\n"}],
         )
-    assert exc.value.code == "CURRENT_BRANCH_EDIT"
+    assert exc.value.code == "DIRTY_WORKTREE"
+    _git(path, "checkout", "--", "README.md")
+    current_ok = service.commit_files_to_branch(
+        USER_A,
+        repo_id,
+        branch_ref=current["fullRef"],
+        base_sha=current["fullSha"],
+        message="update current branch tip",
+        files=[{"path": "README.md", "content": "current edited content\n"}],
+    )
+    assert _git(path, "rev-parse", "refs/heads/main") == current_ok["sha"]
+    assert (path / "README.md").read_text(encoding="utf-8") == "current edited content\n"
+    assert service.get_status(USER_A, repo_id)["clean"] is True
 
 
 def test_commit_edit_historical_replay_new_branch_and_overwrite(tmp_path: Path) -> None:
@@ -1540,3 +1552,139 @@ def test_cherry_pick_unresolve_and_resolved_history_color(tmp_path: Path) -> Non
     done = service.continue_operation(USER_A, repo_id, "continue")
     assert done["status"] == "completed"
     assert _git(path, "show", "restore-test:README.md") == "resolved two"
+
+
+
+def test_working_tree_listing_and_current_branch_commit_edit(tmp_path: Path) -> None:
+    path = make_repo(tmp_path / "repo")
+    server = create_server(USER_A)
+    repo = register(USER_A, server, path)
+    repo_id = repo["id"]
+
+    (path / "new-file.txt").write_text("new content\n", encoding="utf-8")
+    (path / "sub").mkdir()
+    (path / "sub" / "child.txt").write_text("child\n", encoding="utf-8")
+    root = service.list_tree(USER_A, repo_id, ref="WORKING")
+    assert root["ref"] == "WORKING"
+    names = [item["name"] for item in root["entries"]]
+    assert names == ["sub", "new-file.txt", "README.md"]
+    sizes = {item["name"]: item["size"] for item in root["entries"]}
+    assert sizes["new-file.txt"] == len("new content\n")
+    sub = service.list_tree(USER_A, repo_id, ref="WORKING", path="sub")
+    assert [item["name"] for item in sub["entries"]] == ["child.txt"]
+    assert service.get_file(USER_A, repo_id, ref="WORKING", path="new-file.txt")["content"] == "new content\n"
+
+    # Current branch historical commit edit overwrite syncs the checked-out worktree.
+    (path / "new-file.txt").unlink()
+    (path / "sub" / "child.txt").unlink()
+    (path / "sub").rmdir()
+    (path / "a.txt").write_text("a1\n", encoding="utf-8")
+    _git(path, "add", "a.txt")
+    _git(path, "commit", "-m", "add a")
+    c1 = _git(path, "rev-parse", "HEAD")
+    (path / "b.txt").write_text("b1\n", encoding="utf-8")
+    _git(path, "add", "b.txt")
+    _git(path, "commit", "-m", "add b")
+    tip = _git(path, "rev-parse", "HEAD")
+    branches = service.list_branches(USER_A, repo_id)
+    main = next(item for item in branches if item["name"] == "main")
+
+    (path / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+    with pytest.raises(ToolboxError) as exc:
+        service.commit_edit_commit(
+            USER_A,
+            repo_id,
+            branch_ref=main["fullRef"],
+            selected_commit=c1,
+            expected_branch_tip_sha=tip,
+            message="edit current dirty",
+            files=[{"path": "a.txt", "content": "a-edited\n"}],
+            mode="overwrite",
+            confirmed_overwrite=True,
+        )
+    assert exc.value.code == "DIRTY_WORKTREE"
+    (path / "dirty.txt").unlink()
+
+    edited = service.commit_edit_commit(
+        USER_A,
+        repo_id,
+        branch_ref=main["fullRef"],
+        selected_commit=c1,
+        expected_branch_tip_sha=tip,
+        message="edit current clean",
+        files=[{"path": "a.txt", "content": "a-edited\n"}],
+        mode="overwrite",
+        confirmed_overwrite=True,
+    )
+    assert edited["status"] == "completed"
+    assert edited["createdNewBranch"] is False
+    assert _git(path, "rev-parse", "refs/heads/main") == edited["newTip"]
+    assert _git(path, "rev-parse", "HEAD") == edited["newTip"]
+    assert (path / "a.txt").read_text(encoding="utf-8") == "a-edited\n"
+    assert (path / "b.txt").read_text(encoding="utf-8") == "b1\n"
+    assert service.get_status(USER_A, repo_id)["clean"] is True
+
+    (path / "README.md").write_text("index content\n", encoding="utf-8")
+    service.stage_paths(USER_A, repo_id, ["README.md"])
+    index_file = service.get_file(USER_A, repo_id, ref="INDEX", path="README.md")
+    assert index_file["content"] == "index content\n"
+    service.unstage_paths(USER_A, repo_id, ["README.md"])
+    _git(path, "checkout", "--", "README.md")
+
+
+def test_add_untracked_file_to_gitignore(tmp_path: Path) -> None:
+    path = make_repo(tmp_path / "repo")
+    server = create_server(USER_A)
+    repo = register(USER_A, server, path)
+    repo_id = repo["id"]
+
+    (path / "ignored.log").write_text("log\n", encoding="utf-8")
+    (path / "keep.txt").write_text("keep\n", encoding="utf-8")
+    (path / "logs").mkdir()
+    (path / "logs" / "app.log").write_text("app log\n", encoding="utf-8")
+
+    before = service.get_status(USER_A, repo_id)
+    untracked = {item["path"] for item in before["files"] if item["untracked"]}
+    assert {"ignored.log", "keep.txt", "logs/app.log"} <= untracked
+
+    result = service.add_to_gitignore(USER_A, repo_id, path="ignored.log")
+    assert result["added"] is True
+    assert result["pattern"] == "/ignored.log"
+    assert (path / ".gitignore").read_text(encoding="utf-8") == "/ignored.log\n"
+    after = service.get_status(USER_A, repo_id)
+    after_untracked = {item["path"] for item in after["files"] if item["untracked"]}
+    assert "ignored.log" not in after_untracked
+    assert "keep.txt" in after_untracked
+    assert ".gitignore" in after_untracked
+
+    duplicate = service.add_to_gitignore(USER_A, repo_id, path="ignored.log")
+    assert duplicate["added"] is False
+    assert (path / ".gitignore").read_text(encoding="utf-8") == "/ignored.log\n"
+
+    nested = service.add_to_gitignore(USER_A, repo_id, path="logs/app.log")
+    assert nested["added"] is True
+    assert (path / ".gitignore").read_text(encoding="utf-8") == "/ignored.log\n/logs/app.log\n"
+
+    multi = service.add_to_gitignore(
+        USER_A,
+        repo_id,
+        content="*.tmp\nbuild/\n\n/ignored.log\n*.tmp\n",
+    )
+    assert multi["added"] is True
+    assert multi["addedPatterns"] == ["*.tmp", "build/"]
+    assert (path / ".gitignore").read_text(encoding="utf-8") == (
+        "/ignored.log\n/logs/app.log\n*.tmp\nbuild/\n"
+    )
+    duplicate_multi = service.add_to_gitignore(USER_A, repo_id, content="*.tmp\nbuild/\n")
+    assert duplicate_multi["added"] is False
+    assert duplicate_multi["addedPatterns"] == []
+    with pytest.raises(ToolboxError) as exc:
+        service.add_to_gitignore(USER_A, repo_id, content="  \n\n")
+    assert exc.value.code == "INVALID_INPUT"
+
+    with pytest.raises(ToolboxError) as exc:
+        service.add_to_gitignore(USER_A, repo_id, path=".gitignore")
+    assert exc.value.code == "INVALID_PATH"
+    with pytest.raises(ToolboxError) as exc:
+        service.add_to_gitignore(USER_A, repo_id, path="../outside")
+    assert exc.value.code == "INVALID_PATH"

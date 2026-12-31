@@ -1563,6 +1563,41 @@ def list_tree(user: User, repo_id: str, *, ref: str = "", path: str = "") -> dic
     repo = _require_repo(user, repo_id)
     checked_ref = _validate_ref(ref or "HEAD", field="ref")
     rel_path = _safe_rel_path(path, allow_empty=True)
+    if checked_ref == "WORKING":
+        work_dir = _remote_path(repo["repo_path"], rel_path) if rel_path else repo["repo_path"]
+        script = (
+            f"cd {_q(work_dir)} 2>/dev/null || exit 0; "
+            "find . -mindepth 1 -maxdepth 1 -not -name .git -exec sh -c '"
+            'for item do name=${item#./}; '
+            'if [ -d "$item" ] && [ ! -L "$item" ]; then '
+            "printf \"d\\000%s\\000\\000\" \"$name\"; "
+            "else size=$(wc -c < \"$item\" 2>/dev/null | tr -d \"[:space:]\"); "
+            "printf \"f\\000%s\\000%s\\000\" \"$name\" \"$size\"; fi; done; "
+            "' sh {} +"
+        )
+        with _transport(user, repo["server_id"]) as tr:
+            result = _run_shell(tr, script, max_output=MAX_OUTPUT)
+        tokens = result.out.split("\0")
+        entries: list[dict[str, Any]] = []
+        index = 0
+        while index + 2 < len(tokens):
+            kind = tokens[index]
+            name = tokens[index + 1]
+            size_text = tokens[index + 2]
+            index += 3
+            if not name or name in {".", ".."}:
+                continue
+            entry_path = f"{rel_path}/{name}" if rel_path else name
+            entries.append(
+                {
+                    "name": name,
+                    "path": entry_path,
+                    "type": "dir" if kind == "d" else "file",
+                    "size": int(size_text) if size_text.isdigit() else None,
+                }
+            )
+        entries.sort(key=lambda item: (0 if item["type"] == "dir" else 1, item["name"].lower()))
+        return {"ref": "WORKING", "path": rel_path, "entries": entries}
     treeish = f"{checked_ref}:{rel_path}" if rel_path else checked_ref
     with _transport(user, repo["server_id"]) as tr:
         result = _run_git(tr, repo["repo_path"], ["ls-tree", "-z", "-l", treeish], allow_fail=True)
@@ -1611,8 +1646,11 @@ def get_file(user: User, repo_id: str, *, ref: str = "", path: str = "") -> dict
                 "content": "" if is_binary else data.decode("utf-8", errors="replace"),
                 "truncated": False,
             }
-        checked_ref = _validate_ref(checked_ref, field="ref")
-        spec = f"{checked_ref}:{rel_path}"
+        if checked_ref == "INDEX":
+            spec = f":{rel_path}"
+        else:
+            checked_ref = _validate_ref(checked_ref, field="ref")
+            spec = f"{checked_ref}:{rel_path}"
         size_result = _run_git(tr, repo["repo_path"], ["cat-file", "-s", spec], allow_fail=True)
         if size_result.code != 0:
             raise _git_error(size_result)
@@ -1673,6 +1711,87 @@ def delete_file(user: User, repo_id: str, *, path: str, confirmed: bool) -> dict
         status = _get_status(tr, repo["repo_path"])
     _record_log(user.id, repo_id, "delete-file", "success", rel_path)
     return {"path": rel_path, "deleted": True, "status": status}
+
+
+def _gitignore_pattern(rel_path: str) -> str:
+    escaped: list[str] = []
+    for char in rel_path:
+        if char in {"\\", "*", "?", "[", "]", " ", "#", "!"}:
+            escaped.append("\\" + char)
+        else:
+            escaped.append(char)
+    return "/" + "".join(escaped)
+
+
+def add_to_gitignore(
+    user: User,
+    repo_id: str,
+    *,
+    path: str = "",
+    content: str = "",
+) -> dict[str, Any]:
+    repo = _require_repo(user, repo_id)
+    rel_path = ""
+    requested_patterns: list[str] = []
+    if (content or "").strip():
+        if len(content) > 10000:
+            raise ToolboxError("INVALID_INPUT", "忽略规则内容过长", status_code=400, tool_id=TOOL_ID)
+        normalized_content = content.replace("\r\n", "\n").replace("\r", "\n")
+        if "\x00" in normalized_content:
+            raise ToolboxError("INVALID_INPUT", "忽略规则不能包含空字符", status_code=400, tool_id=TOOL_ID)
+        seen_input: set[str] = set()
+        for raw_line in normalized_content.split("\n"):
+            line = raw_line.strip()
+            if not line:
+                continue
+            if len(line) > 500:
+                raise ToolboxError("INVALID_INPUT", "单条忽略规则过长", status_code=400, tool_id=TOOL_ID)
+            if line not in seen_input:
+                seen_input.add(line)
+                requested_patterns.append(line)
+        if not requested_patterns:
+            raise ToolboxError("INVALID_INPUT", "请输入要添加的忽略规则", status_code=400, tool_id=TOOL_ID)
+        if len(requested_patterns) > 100:
+            raise ToolboxError("INVALID_INPUT", "一次最多添加 100 条忽略规则", status_code=400, tool_id=TOOL_ID)
+    else:
+        if not (path or "").strip():
+            raise ToolboxError("INVALID_INPUT", "请输入要添加的忽略规则", status_code=400, tool_id=TOOL_ID)
+        rel_path = _safe_rel_path(path)
+        if rel_path == ".gitignore":
+            raise ToolboxError("INVALID_PATH", "不能将 .gitignore 自身加入忽略列表", status_code=400, tool_id=TOOL_ID)
+        requested_patterns = [_gitignore_pattern(rel_path)]
+    single_pattern = requested_patterns[0] if rel_path else ""
+    with _repo_lock(user.id, repo_id), _audited(user, repo_id, "gitignore") as audit:
+        with _transport(user, repo["server_id"]) as tr:
+            gitignore_path = _remote_path(repo["repo_path"], ".gitignore")
+            try:
+                data = _read_remote_file(tr, gitignore_path)
+                existing = data.decode("utf-8", errors="replace")
+            except ToolboxError as exc:
+                if exc.code != "FILE_NOT_FOUND":
+                    raise
+                existing = ""
+            existing_lines = {line.strip() for line in existing.splitlines() if line.strip()}
+            added_patterns = [pattern for pattern in requested_patterns if pattern not in existing_lines]
+            if added_patterns:
+                if existing and not existing.endswith("\n"):
+                    existing += "\n"
+                existing += "\n".join(added_patterns) + "\n"
+                _write_remote_file(tr, gitignore_path, existing)
+            status = _get_status(tr, repo["repo_path"])
+            audit["summary"] = (
+                f"{rel_path} -> {single_pattern} already ignored"
+                if rel_path and not added_patterns
+                else f"{rel_path + ' -> ' if rel_path else ''}{', '.join(added_patterns[:10]) or requested_patterns[:10]}"
+            )
+    return {
+        "path": rel_path,
+        "pattern": single_pattern,
+        "patterns": requested_patterns,
+        "addedPatterns": added_patterns,
+        "added": bool(added_patterns),
+        "status": status,
+    }
 
 
 # ============================================================
@@ -1916,10 +2035,11 @@ def commit_files_to_branch(
     with _repo_lock(user.id, repo_id), _audited(user, repo_id, "commit-branch") as audit:
         with _transport(user, repo["server_id"]) as tr:
             status = _get_status(tr, repo["repo_path"])
-            if not status["detached"] and status["branch"] == branch:
+            is_current_branch = not status["detached"] and status["branch"] == branch
+            if is_current_branch and not status["clean"]:
                 raise ToolboxError(
-                    "CURRENT_BRANCH_EDIT",
-                    "当前分支的文件修改请直接保存到工作区，并在「变更」页提交",
+                    "DIRTY_WORKTREE",
+                    "当前分支工作区存在未提交修改，请先清理后再提交到该分支",
                     status_code=400,
                     tool_id=TOOL_ID,
                 )
@@ -1986,6 +2106,8 @@ def commit_files_to_branch(
                     raise ToolboxError("BRANCH_CHANGED", "提交时目标分支已被更新，请刷新后重试", status_code=409, tool_id=TOOL_ID)
             finally:
                 _run_shell(tr, f"rm -rf -- {_q(temp_dir)}")
+            if is_current_branch:
+                _run_git(tr, repo["repo_path"], ["reset", "--hard", new_commit])
             if push:
                 upstream = _run_git(
                     tr,
@@ -2101,6 +2223,7 @@ def _apply_commit_edit_result(
     push: bool,
     rewritten: bool,
     confirmed_force_push: bool,
+    sync_current_branch: bool = False,
 ) -> dict[str, Any]:
     repo_path = repo["repo_path"]
     result_branch_ref = branch_ref
@@ -2122,9 +2245,20 @@ def _apply_commit_edit_result(
     else:
         if not branch_ref:
             raise ToolboxError("INVALID_BRANCH", "覆盖模式需要指定目标分支", status_code=400, tool_id=TOOL_ID)
+        if sync_current_branch:
+            main_status = _get_status(tr, repo_path)
+            if not main_status["clean"]:
+                raise ToolboxError(
+                    "DIRTY_WORKTREE",
+                    "当前工作区有未提交修改，请先清理后再覆盖当前分支",
+                    status_code=400,
+                    tool_id=TOOL_ID,
+                )
         updated = _run_git(tr, repo_path, ["update-ref", branch_ref, new_tip, source_tip_sha], allow_fail=True)
         if updated.code != 0:
             raise ToolboxError("BRANCH_CHANGED", "提交时目标分支已被更新，请刷新后重试", status_code=409, tool_id=TOOL_ID)
+        if sync_current_branch:
+            _run_git(tr, repo_path, ["reset", "--hard", new_tip])
     pushed = False
     push_error: str | None = None
     if push and mode == "overwrite":
@@ -2226,10 +2360,11 @@ def commit_edit_commit(
         with _transport(user, repo["server_id"]) as tr:
             if branch_ref:
                 status = _get_status(tr, repo["repo_path"])
-                if mode == "overwrite" and not status["detached"] and status["branch"] == branch:
+                target_is_current = not status["detached"] and status["branch"] == branch
+                if mode == "overwrite" and target_is_current and not status["clean"]:
                     raise ToolboxError(
-                        "CURRENT_BRANCH_EDIT",
-                        "当前工作区检出的分支不能直接覆盖，请先切换到其他分支或选择创建新分支",
+                        "DIRTY_WORKTREE",
+                        "当前工作区有未提交修改，请先清理后再覆盖当前分支",
                         status_code=400,
                         tool_id=TOOL_ID,
                     )
@@ -2275,6 +2410,7 @@ def commit_edit_commit(
                         push=push and mode == "overwrite",
                         rewritten=False,
                         confirmed_force_push=confirmed_force_push,
+                        sync_current_branch=target_is_current and mode == "overwrite",
                     )
                     audit["summary"] = f"{result['branchName']} edit commit {edit_commit[:10]}"
                     return {"status": "completed", "mode": mode, **result}
@@ -2338,6 +2474,7 @@ def commit_edit_commit(
                     push=push and mode == "overwrite",
                     rewritten=True,
                     confirmed_force_push=confirmed_force_push,
+                    sync_current_branch=target_is_current and mode == "overwrite",
                 )
                 audit["summary"] = f"{result['branchName']} replayed after {selected_sha[:10]} -> {new_tip[:10]}"
                 return {"status": "completed", "mode": mode, **result}
@@ -2418,6 +2555,20 @@ def _continue_commit_edit(
             if result.code != 0:
                 raise _git_error(result)
             new_tip = _run_git(tr, work_path, ["rev-parse", "HEAD"]).out.strip()
+            main_status = _get_status(tr, repo_path)
+            sync_current = (
+                op["mode"] == "overwrite"
+                and bool(op["branch_ref"])
+                and not main_status["detached"]
+                and main_status["branch"] == op["branch_name"]
+            )
+            if sync_current and not main_status["clean"]:
+                raise ToolboxError(
+                    "DIRTY_WORKTREE",
+                    "当前工作区有未提交修改，请先清理后再覆盖当前分支",
+                    status_code=400,
+                    tool_id=TOOL_ID,
+                )
             _cleanup_worktree(tr, repo_path, work_path)
             try:
                 result_data = _apply_commit_edit_result(
@@ -2433,6 +2584,7 @@ def _continue_commit_edit(
                     push=bool(op["push"]),
                     rewritten=bool(op["rewritten"]),
                     confirmed_force_push=bool(op["force_push_confirmed"]),
+                    sync_current_branch=sync_current,
                 )
             except Exception:
                 _delete_commit_edit_op(user.id, repo_id)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import subprocess
 from contextlib import contextmanager
+from urllib.parse import quote
 from pathlib import Path
 
 import pytest
@@ -306,3 +307,64 @@ def test_cherry_pick_context_search_and_apply_routes(client: TestClient, tmp_pat
     assert result["status"] == "completed"
     assert result["result"]["branchName"] == "feature/route-picked"
     assert result["result"]["createdNewBranch"] is True
+
+
+def test_branch_routes_support_slash_names(client: TestClient, tmp_path: Path) -> None:
+    login = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+    assert login.status_code == 200
+    user = login.json()["user"]
+    admin = User(id=user["id"], username=user["username"], display_name=user["displayName"], role="admin")
+    server = ssh_server_service.create_server(
+        {
+            "name": "Slash Branch Server",
+            "host": "127.0.0.1",
+            "port": 22,
+            "sshUsername": "admin",
+            "authType": "password",
+            "sshPassword": "secret",
+            "privateKey": "",
+            "privateKeyPassphrase": "",
+            "isPublic": False,
+            "allowedUserIds": [],
+        },
+        admin,
+    )
+    repo_path = _make_repo(tmp_path / "slash-branch-repo")
+    created = client.post(
+        "/api/tools/git-tool/repositories",
+        json={"serverId": server["id"], "repoPath": str(repo_path), "name": "Slash Branch"},
+    )
+    assert created.status_code == 201, created.text
+    repo_id = created.json()["repository"]["id"]
+    branch = client.post(
+        f"/api/tools/git-tool/repositories/{repo_id}/branches",
+        json={"name": "bugfix/sidebar", "fromRef": "main"},
+    )
+    assert branch.status_code == 201, branch.text
+
+    checkout = client.post(
+        f"/api/tools/git-tool/repositories/{repo_id}/branches/{quote('bugfix/sidebar', safe='')}/checkout",
+        json={},
+    )
+    assert checkout.status_code == 200, checkout.text
+    assert checkout.json()["status"]["branch"] == "bugfix/sidebar"
+
+    renamed = client.patch(
+        f"/api/tools/git-tool/repositories/{repo_id}/branches/{quote('bugfix/sidebar', safe='')}",
+        json={"newName": "bugfix/sidebar-v2"},
+    )
+    assert renamed.status_code == 200, renamed.text
+    assert any(item["name"] == "bugfix/sidebar-v2" for item in renamed.json()["branches"])
+
+    target = client.post(
+        f"/api/tools/git-tool/repositories/{repo_id}/branches",
+        json={"name": "feature/temp-delete", "fromRef": "main"},
+    )
+    assert target.status_code == 201, target.text
+    removed = client.request(
+        "DELETE",
+        f"/api/tools/git-tool/repositories/{repo_id}/branches/{quote('feature/temp-delete', safe='')}",
+        json={"force": True, "confirmed": True},
+    )
+    assert removed.status_code == 200, removed.text
+    assert all(item["name"] != "feature/temp-delete" for item in removed.json()["branches"])

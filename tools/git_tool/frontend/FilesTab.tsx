@@ -23,7 +23,7 @@ import type { Branch, CommitItem, FileView, Remote, Tag as TagItem, TreeEntry } 
 import { API, errorMessage, formatDate, formatSize } from './utils';
 import { ConfirmModal, EmptyBlock, Modal, Spinner } from './ui';
 
-type VersionKind = 'head' | 'branch' | 'remote' | 'tag' | 'commit';
+type VersionKind = 'working' | 'branch' | 'remote' | 'tag' | 'commit';
 type SelectedVersion = {
   ref: string;
   label: string;
@@ -51,26 +51,16 @@ function currentBranchOf(branches: Branch[]): Branch | null {
   return branches.find((branch) => branch.current && !branch.remote) || null;
 }
 
-function currentBranchLabel(branches: Branch[]): string {
-  const current = currentBranchOf(branches);
-  return current ? `当前分支 · ${current.name}` : '当前分支 · HEAD';
-}
-
-function currentBranchDetail(branches: Branch[]): string | undefined {
-  const current = currentBranchOf(branches);
-  return current ? `${current.sha} · ${current.subject}` : undefined;
-}
-
 function commitMatches(commit: CommitItem, query: string): boolean {
   return `${commit.shortSha} ${commit.sha} ${commit.subject} ${commit.author} ${commit.refs.join(' ')}`
     .toLowerCase()
     .includes(query);
 }
 
-function isWorkingTreeVersion(ref: string, branches: Branch[]): boolean {
-  if (ref === 'HEAD') return true;
-  const current = currentBranchOf(branches);
-  return Boolean(current && ref === current.fullRef);
+const WORKING_REF = 'WORKING';
+
+function isWorkingTreeVersion(ref: string): boolean {
+  return ref === WORKING_REF;
 }
 
 export function FilesTab({
@@ -78,17 +68,20 @@ export function FilesTab({
   onRefresh,
   onOpenConflicts,
   notify,
+  onDirtyChange,
 }: {
   repoId: string;
   onRefresh: () => Promise<void>;
   onOpenConflicts: () => void;
   notify: (text: string, error?: boolean) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
-  const [appliedRef, setAppliedRef] = useState('HEAD');
+  const [appliedRef, setAppliedRef] = useState(WORKING_REF);
   const [selectedVersion, setSelectedVersion] = useState<SelectedVersion>({
-    ref: 'HEAD',
-    label: '当前分支',
-    kind: 'head',
+    ref: WORKING_REF,
+    label: '工作区',
+    detail: '当前仓库实时状态',
+    kind: 'working',
   });
   const [branches, setBranches] = useState<Branch[]>([]);
   const [tags, setTags] = useState<TagItem[]>([]);
@@ -127,10 +120,10 @@ export function FilesTab({
   const [forceConfirmOpen, setForceConfirmOpen] = useState(false);
 
   const currentBranch = useMemo(() => currentBranchOf(branches), [branches]);
-  const workingTreeView = isWorkingTreeVersion(appliedRef, branches);
+  const workingTreeView = isWorkingTreeVersion(appliedRef);
   const targetDraftBranch =
     !workingTreeView &&
-    (selectedVersion.kind === 'branch' || selectedVersion.kind === 'head' || selectedVersion.kind === undefined)
+    (selectedVersion.kind === 'branch' || selectedVersion.kind === undefined)
       ? branches.find((branch) => !branch.remote && branch.fullRef === appliedRef) || null
       : null;
   const commitEditSourceBranch =
@@ -156,6 +149,32 @@ export function FilesTab({
   const readonlyNote = appliedRef.startsWith('refs/remotes/')
     ? '远端分支只读 · 请先创建/切换到对应本地分支'
     : '当前版本只读';
+  const unsavedDraftCount = Object.values(draftsByBranch).reduce(
+    (total, entry) => total + Object.keys(entry.files).length,
+    0,
+  );
+  const editDirty = Boolean(editMode && selectedFile && editContent !== selectedFile.content);
+  const hasUnsavedChanges = unsavedDraftCount > 0 || editDirty;
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) return undefined;
+    function handleBeforeUnload(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasUnsavedChanges]);
+
+  useEffect(() => {
+    onDirtyChange?.(hasUnsavedChanges);
+  }, [hasUnsavedChanges, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
 
   function createCommitEditDraft(): BranchDraft {
     const branch = commitEditSourceBranch;
@@ -204,17 +223,6 @@ export function FilesTab({
         if (cancelled) return;
         setBranches(branchResult.branches);
         setTags(tagResult.tags);
-        setSelectedVersion((current) =>
-          current.ref === 'HEAD'
-            ? {
-                ref: 'HEAD',
-                label: currentBranchLabel(branchResult.branches),
-                detail: currentBranchDetail(branchResult.branches),
-                fullSha: currentBranchOf(branchResult.branches)?.fullSha,
-                kind: 'head',
-              }
-            : current,
-        );
       })
       .catch(() => undefined);
     return () => {
@@ -230,15 +238,6 @@ export function FilesTab({
     setBranches(branchResult.branches);
     setTags(tagResult.tags);
     setSelectedVersion((current) => {
-      if (current.ref === 'HEAD') {
-        return {
-          ref: 'HEAD',
-          label: currentBranchLabel(branchResult.branches),
-          detail: currentBranchDetail(branchResult.branches),
-          fullSha: currentBranchOf(branchResult.branches)?.fullSha,
-          kind: 'head',
-        };
-      }
       const branch = branchResult.branches.find((item) => item.fullRef === current.ref);
       if (branch) {
         return {
@@ -274,7 +273,9 @@ export function FilesTab({
     try {
       const freshBranches = await refreshVersionRefs();
       const current = currentBranchOf(freshBranches);
-      const selectedBranch = freshBranches.find((branch) => branch.fullRef === selectedVersion.ref);
+      const selectedBranch =
+        freshBranches.find((branch) => branch.fullRef === selectedVersion.ref) ||
+        freshBranches.find((branch) => branch.fullRef === selectedVersion.sourceBranchRef);
       setPickerBranchRef(selectedBranch?.fullRef || current?.fullRef || freshBranches[0]?.fullRef || '');
     } catch (exc) {
       notify(errorMessage(exc), true);
@@ -730,13 +731,10 @@ export function FilesTab({
   }
 
   const normalizedSearch = versionSearch.trim().toLowerCase();
-  const currentBranchMatches = useMemo(() => {
+  const workingTreeMatches = useMemo(() => {
     if (!normalizedSearch) return true;
-    const current = currentBranch;
-    return `当前分支 ${current?.name || 'head'} ${current?.sha || ''} ${current?.subject || ''}`
-      .toLowerCase()
-      .includes(normalizedSearch);
-  }, [currentBranch, normalizedSearch]);
+    return '工作区 实时 当前仓库 未提交 未跟踪 工作目录 working'.includes(normalizedSearch);
+  }, [normalizedSearch]);
   const filteredBranches = useMemo(() => {
     if (!normalizedSearch) return branches;
     return branches.filter((branch) => {
@@ -763,7 +761,7 @@ export function FilesTab({
     ? matchedSelectedCommits
     : selectedBranchCommits;
   const hasVersionMatches =
-    (currentBranchMatches && Boolean(currentBranch)) ||
+    workingTreeMatches ||
     filteredBranches.length > 0 ||
     filteredTags.length > 0;
   const editBranchCommits = commitEditSourceBranch ? branchCommits[commitEditSourceBranch.fullRef] || [] : [];
@@ -773,7 +771,7 @@ export function FilesTab({
       ? editSelectedCommitIndex
       : null
     : 0;
-  const editCanOverwrite = Boolean(commitEditSourceBranch && !commitEditSourceBranch.current);
+  const editCanOverwrite = Boolean(commitEditSourceBranch);
   const editHasUpstream = Boolean(commitEditSourceBranch?.upstream);
   const editNeedsForce =
     editSubmitMode === 'overwrite' &&
@@ -1036,35 +1034,34 @@ export function FilesTab({
           ) : (
             <div className="gt-picker-columns">
               <section className="gt-picker-section">
-                <h4>分支与标签 ({filteredBranches.length + filteredTags.length})</h4>
+                <h4>工作区、分支与标签 ({filteredBranches.length + filteredTags.length + (workingTreeMatches ? 1 : 0)})</h4>
                 <div className="gt-picker-list">
                   {versionCommitsLoading ? (
                     <Spinner label="正在加载分支…" />
                   ) : (
                     <>
-                      {currentBranchMatches && currentBranch && (
+                      {workingTreeMatches && (
                         <button
                           type="button"
-                          className={`gt-picker-row-button${draftVersion?.ref === 'HEAD' ? ' is-active' : ''}`}
+                          className={`gt-picker-row-button${draftVersion?.ref === WORKING_REF ? ' is-active' : ''}`}
                           onClick={() => {
                             setDraftVersion({
-                              ref: 'HEAD',
-                              label: currentBranchLabel(branches),
-                              detail: currentBranchDetail(branches),
-                              fullSha: currentBranch.fullSha,
-                              kind: 'head',
+                              ref: WORKING_REF,
+                              label: '工作区',
+                              detail: '当前仓库实时状态',
+                              kind: 'working',
                             });
-                            setPickerBranchRef(currentBranch.fullRef);
+                            setPickerBranchRef(currentBranch?.fullRef || pickerBranchRef);
                           }}
                         >
-                          <span className="gt-picker-row-icon"><GitCommitHorizontal size={14} /></span>
+                          <span className="gt-picker-row-icon"><Folder size={14} /></span>
                           <span className="gt-picker-option-body">
                             <span className="gt-picker-row-title">
-                              <strong>当前分支 · {currentBranch.name}</strong>
-                              {draftVersion?.ref === 'HEAD' && <span className="gt-badge gt-badge-success">已选</span>}
-                              <span className="gt-badge gt-badge-success">HEAD</span>
+                              <strong>工作区</strong>
+                              {draftVersion?.ref === WORKING_REF && <span className="gt-badge gt-badge-success">已选</span>}
+                              <span className="gt-badge gt-badge-working">实时</span>
                             </span>
-                            <small><code>{currentBranch.sha}</code> · {currentBranch.subject}</small>
+                            <small>当前仓库实时状态（包含未提交与未跟踪文件）</small>
                           </span>
                         </button>
                       )}
@@ -1074,7 +1071,7 @@ export function FilesTab({
                           ? commits.filter((commit) => commitMatches(commit, normalizedSearch)).length
                           : 0;
                         const selectedBranch = draftVersion?.ref === branch.fullRef;
-                        const viewingBranch = draftVersion?.ref !== 'HEAD' && draftVersion?.ref !== branch.fullRef && pickerBranchRef === branch.fullRef;
+                        const viewingBranch = draftVersion?.kind !== 'working' && draftVersion?.ref !== branch.fullRef && pickerBranchRef === branch.fullRef;
                         return (
                           <button
                             type="button"
@@ -1141,8 +1138,8 @@ export function FilesTab({
                           </button>
                         );
                       })}
-                      {!currentBranchMatches && filteredBranches.length === 0 && filteredTags.length === 0 && (
-                        <div className="gt-picker-empty">没有匹配的分支或标签</div>
+                      {!workingTreeMatches && filteredBranches.length === 0 && filteredTags.length === 0 && (
+                        <div className="gt-picker-empty">没有匹配的工作区、分支或标签</div>
                       )}
                     </>
                   )}
@@ -1422,8 +1419,10 @@ export function FilesTab({
                     <strong>强行覆盖原分支</strong>
                     <small>
                       {editCanOverwrite
-                        ? '重写目标分支历史，后续提交会生成新哈希'
-                        : '当前分支正在工作区检出，不能覆盖；请选择创建新分支'}
+                        ? commitEditSourceBranch?.current
+                          ? '重写当前分支历史并同步工作区，要求工作区干净，后续提交会生成新哈希'
+                          : '重写目标分支历史，后续提交会生成新哈希'
+                        : '当前分支不可覆盖；请选择创建新分支'}
                     </small>
                   </span>
                 </label>

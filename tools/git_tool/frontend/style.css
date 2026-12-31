@@ -970,3 +970,51 @@ textarea.gt-input { resize: vertical; line-height: 1.5; }
 .gt-cp-line-resolved .gt-gl-code pre { color: #78350f; }
 .gt-cp-code-line.is-resolved-line { background: #fffbeb; }
 .gt-cp-code-line.is-resolved-line .gt-cp-line-no { background: #fef3c7; color: #92400e; }
+
+/* Revamped changes tab */
+.gt-changes-hero { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; padding: 12px 14px; border: 1px solid #dbe3ef; border-radius: 12px; background: linear-gradient(135deg, #f8fafc, #eef2ff); }
+.gt-changes-hero-copy { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.gt-changes-hero-icon { display: grid; width: 34px; height: 34px; flex: 0 0 auto; place-items: center; border-radius: 10px; background: #e0e7ff; color: #4338ca; }
+.gt-changes-hero-copy h2 { margin: 0; color: #1e293b; font-size: 15px; }
+.gt-changes-hero-copy p { margin: 2px 0 0; color: #64748b; font-size: 11px; }
+.gt-changes-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.gt-change-chip { display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 999px; background: #f1f5f9; color: #475569; font-size: 10px; font-weight: 600; }
+.gt-change-chip.is-staged { background: #dcfce7; color: #166534; }
+.gt-change-chip.is-unstaged { background: #fef3c7; color: #92400e; }
+.gt-change-chip.is-conflict { background: #fee2e2; color: #b91c1c; }
+.gt-change-chip.is-clean { background: #dcfce7; color: #15803d; }
+.gt-change-chip.is-dirty { background: #e0e7ff; color: #3730a3; }
+.gt-changes-layout-v2 { grid-template-columns: minmax(320px, 0.82fr) minmax(0, 1.65fr); align-items: start; }
+.gt-changes-layout-v2 .gt-file-lists { max-height: 460px; }
+.gt-file-group h3 { display: flex; align-items: center; justify-content: space-between; padding: 7px 14px 5px; }
+.gt-file-group.is-conflict h3 { color: #b91c1c; }
+.gt-file-group.is-staged h3 { color: #15803d; }
+.gt-file-group.is-unstaged h3 { color: #92400e; }
+.gt-file-group-count { display: inline-grid; min-width: 18px; place-items: center; padding: 1px 5px; border-radius: 999px; background: #e2e8f0; color: #475569; font-size: 10px; font-weight: 600; }
+.gt-file-group.is-conflict .gt-file-group-count { background: #fee2e2; color: #b91c1c; }
+.gt-file-group.is-staged .gt-file-group-count { background: #dcfce7; color: #166534; }
+.gt-file-group.is-unstaged .gt-file-group-count { background: #fef3c7; color: #92400e; }
+.gt-changes-layout-v2 .gt-file-row { padding: 8px 12px 8px 14px; border-bottom: 1px solid #f1f5f9; }
+.gt-changes-layout-v2 .gt-file-row:last-child { border-bottom: 0; }
+.gt-changes-layout-v2 .gt-commit-box { gap: 10px; padding: 14px; background: linear-gradient(180deg, #f8fafc, #fff); }
+.gt-commit-box-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.gt-commit-box-head strong { color: #1e293b; font-size: 13px; }
+.gt-commit-box-head span { color: #64748b; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
+.gt-changes-preview { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.gt-changes-preview-body { display: flex; flex-direction: column; min-width: 0; padding: 12px 14px; }
+.gt-changes-preview-body > .gt-gl-diff { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.gt-changes-preview-body .gt-gl-diff-scroll { max-height: 72vh; }
+.gt-changes-preview-body .gt-gl-diff-state { padding: 20px 16px; }
+@media (max-width: 980px) {
+  .gt-changes-layout-v2 { grid-template-columns: 1fr; }
+}
+
+.gt-commit-box-head { justify-content: flex-end; }
+
+.gt-commit-field-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.gt-commit-label { color: #334155; font-size: 14px; font-weight: 600; }
+.gt-commit-branch { min-width: 0; overflow: hidden; color: #64748b; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
+
+.gt-settings-remotes-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.gt-settings-remotes-head > div { min-width: 0; }
+.gt-settings-remotes-head > button { flex: 0 0 auto; }

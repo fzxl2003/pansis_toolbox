@@ -54,6 +54,11 @@ class DiscardPayload(BaseModel):
     confirmed: bool = False
 
 
+class IgnorePathPayload(BaseModel):
+    path: str = Field(default="", max_length=1000)
+    content: str = Field(default="", max_length=10000)
+
+
 class SaveFilePayload(BaseModel):
     path: str = Field(min_length=1, max_length=1000)
     content: str = Field(max_length=service.MAX_FILE_SIZE)
@@ -332,6 +337,12 @@ def discard(request: Request, repo_id: str, payload: DiscardPayload) -> dict[str
     return {"status": service.discard_paths(user, repo_id, payload.paths, payload.confirmed)}
 
 
+@router.post("/repositories/{repo_id}/gitignore")
+def add_to_gitignore(request: Request, repo_id: str, payload: IgnorePathPayload) -> dict[str, Any]:
+    user = require_user(request)
+    return service.add_to_gitignore(user, repo_id, path=payload.path, content=payload.content)
+
+
 @router.get("/repositories/{repo_id}/tree")
 def get_tree(
     request: Request,
@@ -501,19 +512,19 @@ def create_branch(request: Request, repo_id: str, payload: BranchPayload) -> dic
     )
 
 
-@router.post("/repositories/{repo_id}/branches/{name}/checkout")
+@router.post("/repositories/{repo_id}/branches/{name:path}/checkout")
 def checkout_branch(request: Request, repo_id: str, name: str) -> dict[str, Any]:
     user = require_user(request)
     return service.checkout_branch(user, repo_id, name)
 
 
-@router.patch("/repositories/{repo_id}/branches/{name}")
+@router.patch("/repositories/{repo_id}/branches/{name:path}")
 def rename_branch(request: Request, repo_id: str, name: str, payload: RenameBranchPayload) -> dict[str, Any]:
     user = require_user(request)
     return service.rename_branch(user, repo_id, name, payload.newName)
 
 
-@router.delete("/repositories/{repo_id}/branches/{name}")
+@router.delete("/repositories/{repo_id}/branches/{name:path}")
 def delete_branch(
     request: Request,
     repo_id: str,
@@ -543,7 +554,7 @@ def create_tag(request: Request, repo_id: str, payload: TagPayload) -> dict[str,
     return service.create_tag(user, repo_id, name=payload.name, ref=payload.ref, message=payload.message)
 
 
-@router.delete("/repositories/{repo_id}/tags/{name}")
+@router.delete("/repositories/{repo_id}/tags/{name:path}")
 def delete_tag(request: Request, repo_id: str, name: str) -> dict[str, Any]:
     user = require_user(request)
     return service.delete_tag(user, repo_id, name)

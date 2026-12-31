@@ -234,6 +234,7 @@ export function BranchesHub({
             branches={branches}
             tags={tags}
             remotes={remotes}
+            refreshToken={`${reloadToken}:${reloadTick}`}
             onRefresh={async () => {
               await onRefresh();
               setReloadTick((value) => value + 1);

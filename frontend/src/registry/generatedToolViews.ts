@@ -1,6 +1,7 @@
 import { lazy } from 'react';
 
 export const generatedToolViews = {
+  "agent_demo": lazy(() => import("../../../tools/agent_demo/frontend/index")),
   "airplay_subscription_manager": lazy(() => import("../../../tools/airplay_subscription_manager/frontend/index")),
   "docker_manager": lazy(() => import("../../../tools/docker_manager/frontend/index")),
   "experiment_monitor": lazy(() => import("../../../tools/experiment_monitor/frontend/index")),

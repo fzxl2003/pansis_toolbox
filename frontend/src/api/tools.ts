@@ -106,6 +106,7 @@ export type StorageUsageMatrixEntry = {
 };
 
 export type StorageUsage = {
+  conversationBytes?: number;
   grandTotal: number;
   tools: StorageUsageTool[];
   users: StorageUsageUser[];
@@ -133,6 +134,7 @@ export type MyStorageTool = {
 };
 
 export type MyStorage = {
+  conversationBytes?: number;
   userId: string;
   totalBytes: number;
   tools: MyStorageTool[];

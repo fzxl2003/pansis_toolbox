@@ -1,0 +1,28 @@
+.demo-report {
+  display: grid;
+  gap: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.demo-report header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  font-size: 16px;
+}
+.demo-report header span {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  padding: 3px 10px;
+  border-radius: 12px;
+  font-size: 12px;
+}
+.demo-report ul {
+  margin: 4px 0 0;
+  padding-left: 1.4em;
+}
+.demo-report p {
+  margin: 0;
+  white-space: pre-wrap;
+}

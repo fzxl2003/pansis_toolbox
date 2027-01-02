@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -5,11 +6,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.app.api import routes_auth, routes_health, routes_settings, routes_tools, routes_widgets
+from backend.app.agent import storage as conversations
+from backend.app.api import routes_agent, routes_auth, routes_health, routes_settings, routes_tools, routes_widgets
 from backend.app.core.config import get_settings
 from backend.app.core.errors import ToolboxError, toolbox_error_handler, unhandled_error_handler
 from backend.app.core.logging import configure_logging
 from backend.app.registry.loader import discover_tools, register_tool_routers
+from backend.app.services import agent_service
 from backend.app.services.auth_service import ensure_default_user
 from backend.app.services.scheduler_service import scheduler
 from backend.app.services.ssh_connection_service import close_all as close_ssh_connections
@@ -36,6 +39,7 @@ def create_app() -> FastAPI:
     app.include_router(routes_widgets.router, prefix=settings.api_prefix)
     app.include_router(routes_settings.router, prefix=settings.api_prefix)
 
+    app.include_router(routes_agent.router, prefix=settings.api_prefix)
     ensure_default_user()
     tools = discover_tools(settings.tools_dir)
     register_tool_routers(app, tools)
@@ -43,11 +47,19 @@ def create_app() -> FastAPI:
 
     @app.on_event("startup")
     async def start_scheduler() -> None:
+        await asyncio.to_thread(conversations.housekeeping, True)
+        scheduler.add_interval_task(
+            tool_id="__platform__",
+            name="conversation_expiry",
+            interval_seconds=600,
+            callback=lambda: asyncio.to_thread(conversations.housekeeping),
+        )
         await scheduler.start()
 
     @app.on_event("shutdown")
     async def stop_scheduler() -> None:
         await scheduler.stop()
+        await asyncio.to_thread(agent_service.shutdown)
         close_ssh_connections()
 
     return app

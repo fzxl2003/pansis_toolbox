@@ -49,7 +49,7 @@ COPY scripts ./scripts
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 
 RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir .
+    && pip install --no-cache-dir ".[agent]"
 
 RUN python - <<'PY'
 from __future__ import annotations

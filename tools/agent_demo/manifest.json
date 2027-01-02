@@ -1,0 +1,58 @@
+{
+  "id": "agent_demo",
+  "name": "Agent 演示",
+  "description": "连接 SSH 服务器，体验普通对话、结构化检查报告和命令审批。",
+  "enabled": true,
+  "category": "ops",
+  "icon": {
+    "type": "lucide",
+    "name": "wrench"
+  },
+  "displayMode": "standard",
+  "entry": {
+    "frontend": "frontend/index.tsx",
+    "backend": "backend/router.py"
+  },
+  "api": {
+    "prefix": "/api/tools/agent-demo"
+  },
+  "widgets": [],
+  "dependencies": {},
+  "permissions": {
+    "filesystem": false,
+    "network": true,
+    "longRunningTask": true,
+    "userData": true
+  },
+  "agentActions": [
+    {
+      "id": "diagnose",
+      "ssh": true,
+      "instructions": "根据实际执行结果分析，给出证据和建议。拒绝的命令不要换写法重试。",
+      "retention": ["temporary", "persistent"],
+      "conversationModes": [
+        "new",
+        "continue",
+        "copy"
+      ],
+      "unregisteredCommandApproval": true,
+      "commands": [
+        {
+          "command": "df -h",
+          "purpose": "查看各挂载点的磁盘容量和用量",
+          "approval": false
+        },
+        {
+          "command": "uptime",
+          "purpose": "查看运行时间与系统负载",
+          "approval": false
+        },
+        {
+          "command": "du -sh /var/log",
+          "purpose": "统计日志目录大小，可能增加磁盘读取负载",
+          "approval": true
+        }
+      ]
+    }
+  ]
+}

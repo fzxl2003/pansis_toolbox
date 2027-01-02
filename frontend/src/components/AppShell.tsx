@@ -1,4 +1,4 @@
-import { Home, Settings, Sparkles } from 'lucide-react';
+import { Home, MessageSquare, Settings, Sparkles } from 'lucide-react';
 import { useState } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
 
@@ -27,6 +27,10 @@ export function AppShell() {
           <NavLink to="/settings" className={({ isActive }) => (isActive ? 'nav-item active' : 'nav-item')}>
             <Settings size={18} />
             <span>设置</span>
+          </NavLink>
+          <NavLink to="/conversations" className={({ isActive }) => (isActive ? 'nav-item active' : 'nav-item')}>
+            <MessageSquare size={18} />
+            <span>对话</span>
           </NavLink>
         </nav>
         <AuthStatus />

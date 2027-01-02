@@ -279,8 +279,12 @@ def delete_user(user_id: str, actor: User | None = None) -> None:
                 status_code=403,
             )
         connection.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_profiles'").fetchone():
+            connection.execute("DELETE FROM agent_profiles WHERE owner = ?", (user_id,))
         connection.execute("DELETE FROM users WHERE id = ?", (user_id,))
         connection.commit()
+    from backend.app.services.agent_service import clear_account
+    clear_account(user_id)
 
 
 def hash_password(password: str, salt: str) -> str:

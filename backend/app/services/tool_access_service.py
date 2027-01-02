@@ -295,7 +295,8 @@ def get_storage_usage(tools: list[RegisteredTool]) -> dict[str, Any]:
     # Aggregate per-user totals.
     user_rows: list[dict[str, Any]] = []
     for uid, uroot in user_dirs.items():
-        total = sum(v for (u, _t), v in matrix.items() if u == uid)
+        conversation_bytes = _dir_size(uroot / "conversations")
+        total = conversation_bytes + sum(v for (u, _t), v in matrix.items() if u == uid)
         info = user_info.get(uid)
         if info is not None:
             username = info.username
@@ -308,13 +309,15 @@ def get_storage_usage(tools: list[RegisteredTool]) -> dict[str, Any]:
             "username": username,
             "displayName": display_name,
             "totalBytes": total,
+            "conversationBytes": conversation_bytes,
         })
 
     # Sort: tools by total desc, users by total desc.
     tool_rows.sort(key=lambda r: r["totalBytes"], reverse=True)
     user_rows.sort(key=lambda r: r["totalBytes"], reverse=True)
 
-    grand_total = sum(r["totalBytes"] for r in tool_rows)
+    conversation_total = sum(r["conversationBytes"] for r in user_rows)
+    grand_total = conversation_total + sum(r["totalBytes"] for r in tool_rows)
 
     matrix_rows = [
         {"userId": uid, "toolId": tid, "bytes": size}
@@ -323,6 +326,7 @@ def get_storage_usage(tools: list[RegisteredTool]) -> dict[str, Any]:
 
     return {
         "grandTotal": grand_total,
+        "conversationBytes": conversation_total,
         "tools": tool_rows,
         "users": user_rows,
         "matrix": matrix_rows,
@@ -346,7 +350,8 @@ def get_user_storage_usage(user: User, tools: list[RegisteredTool]) -> dict[str,
         })
         total += size
     tool_rows.sort(key=lambda r: r["bytes"], reverse=True)
-    return {"userId": user.id, "totalBytes": total, "tools": tool_rows}
+    size = _dir_size(tools_dir.parent / "conversations")
+    return {"userId": user.id, "totalBytes": total + size, "conversationBytes": size, "tools": tool_rows}
 
 
 def enforce_tool_access_dependency(tool_id: str):

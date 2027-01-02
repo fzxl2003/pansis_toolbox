@@ -1,3 +1,5 @@
+import { DebugSetting } from '../shared/agent/ContextDebug';
+import { AgentProfiles, ConversationStorage } from '../shared/agent/AgentSettings';
 import { FormEvent, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
@@ -59,7 +61,7 @@ import { LoginPanel } from '../components/LoginPanel';
 
 type ManagedUser = AuthUser & { disabled: boolean };
 
-type TabId = 'personal' | 'ssh' | 'githubKeys' | 'proxy' | 'users' | 'data' | 'access' | 'email' | 'about';
+type TabId = 'agent' | 'personal' | 'ssh' | 'githubKeys' | 'proxy' | 'users' | 'data' | 'access' | 'email' | 'about';
 
 const emptySshServer: SshServerPayload = {
   name: '', host: '', port: 22, sshUsername: '', authType: 'password', sshPassword: '',
@@ -110,7 +112,7 @@ function formatBytes(bytes: number): string {
 
 export function SettingsPage() {
   const [me, setMe] = useState<AuthUser | null>(null);
-  const [activeTab, setActiveTab] = useState<TabId>('personal');
+  const [activeTab, setActiveTab] = useState<TabId>(window.location.hash === '#agent' ? 'agent' : window.location.hash === '#ssh' ? 'ssh' : 'personal');
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
@@ -122,7 +124,7 @@ export function SettingsPage() {
 
   // If non-admin tries to access an admin tab, redirect to personal.
   useEffect(() => {
-    if (me && !isAdmin && !['personal', 'ssh', 'githubKeys', 'about'].includes(activeTab)) {
+    if (me && !isAdmin && !['personal', 'agent', 'ssh', 'githubKeys', 'about'].includes(activeTab)) {
       setActiveTab('personal');
     }
   }, [me, isAdmin, activeTab]);
@@ -152,6 +154,7 @@ export function SettingsPage() {
 
   const tabs: { id: TabId; label: string; icon: typeof Users; adminOnly: boolean }[] = [
     { id: 'personal', label: '个人', icon: KeyRound, adminOnly: false },
+    { id: 'agent', label: 'AI 与 Agent', icon: KeyRound, adminOnly: false },
     { id: 'ssh', label: 'SSH 服务器', icon: Server, adminOnly: false },
     { id: 'githubKeys', label: 'GitHub 密钥', icon: KeyRound, adminOnly: false },
     { id: 'proxy', label: '代理设置', icon: Globe, adminOnly: true },
@@ -200,6 +203,8 @@ export function SettingsPage() {
         {activeTab === 'ssh' && (
           <SshServersTab isAdmin={isAdmin} onError={handleError} onSuccess={showSuccess} />
         )}
+        {activeTab === 'agent' && isAdmin && <DebugSetting />}
+        {activeTab === 'agent' && <AgentProfiles />}
         {activeTab === 'githubKeys' && <GithubKeysTab onError={handleError} onSuccess={showSuccess} />}
         {activeTab === 'proxy' && isAdmin && <ProxySettingsTab onError={handleError} onSuccess={showSuccess} />}
         {activeTab === 'users' && isAdmin && (
@@ -311,13 +316,14 @@ function PersonalTab({
         </form>
       </section>
 
+      <ConversationStorage bytes={myStorage?.conversationBytes ?? 0} reload={loadMyStorage} />
       <DataCleanupPanel
         isAdminMode={false}
         personalAdminId={me.role === 'admin' ? me.id : undefined}
         onError={onError}
         onSuccess={onSuccess}
         storageMap={storageMap}
-        totalBytes={myStorage?.totalBytes ?? 0}
+        totalBytes={(myStorage?.totalBytes ?? 0) - (myStorage?.conversationBytes ?? 0)}
         onAfterDelete={loadMyStorage}
       />
     </>
@@ -705,12 +711,13 @@ function ToolDataTab({
         </div>
       </section>
 
+      <p className="muted">全部用户的独立对话空间共 {formatBytes(usage?.conversationBytes ?? 0)}，不计入工具清理范围。</p>
       <DataCleanupPanel
         isAdminMode={true}
         onError={onError}
         onSuccess={onSuccess}
         storageMap={storageMap}
-        totalBytes={usage?.grandTotal ?? 0}
+        totalBytes={(usage?.grandTotal ?? 0) - (usage?.conversationBytes ?? 0)}
         users={users}
         storageMatrix={usage?.matrix}
         onAfterDelete={loadUsage}

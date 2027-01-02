@@ -19,6 +19,7 @@ storage/          本地数据库、上传文件和用户工具数据
 
 | 工具 ID                | 名称               | 分类        | API 前缀                          | 额外运行依赖                   |
 | ---------------------- | ------------------ | ----------- | --------------------------------- | ------------------------------ |
+| `agent_demo`         | Agent 演示         | `ops`     | `/api/tools/agent-demo`         | `.[agent]`、个人模型配置和 SSH |
 | `docker_manager`     | Docker 多租户管理  | `ops`     | `/api/tools/docker-manager`     | `paramiko`, `cryptography` |
 | `experiment_monitor` | 实验监控报警与触发 | `ops`     | `/api/tools/experiment-monitor` | `paramiko`                   |
 | `memo_demo`          | 备忘录 Demo        | `text`    | `/api/tools/memo-demo`          | 无                             |
@@ -33,14 +34,14 @@ storage/          本地数据库、上传文件和用户工具数据
 
 ## 本地环境配置
 
-推荐使用 Conda 环境 `pansis_toolbox`。当前仓库在该环境下验证过 Python 测试和前端构建。
+后端要求 Python 3.10 或更高版本。推荐使用 Conda 环境 `pansis_toolbox`。当前仓库在该环境下验证过 Python 测试和前端构建。
 
 “服务导航”使用 Python 标准库进行 TCP 连接和轻量协议探测，无需安装 Nmap 或其他扫描程序。
 
 ```bash
 conda create -n pansis_toolbox python=3.11 nodejs -c conda-forge
 conda activate pansis_toolbox
-python -m pip install -e ".[dev]"
+python -m pip install -e ".[dev,agent]"
 npm --prefix frontend install
 npm --prefix tools/git_blog install
 ```
@@ -210,6 +211,12 @@ npm run generate:tools
 - `standard`：默认工具页，保留主框架导航。
 - `fullscreen`：全屏工具页，隐藏主框架侧边栏和页面 padding。
 - `flexible`：允许用户在标准/全屏之间切换。
+
+## 对话与 Agent
+
+在「设置 → AI 与 Agent」保存个人模型配置，即可从左侧「对话」发起普通对话。若要体验远程操作，在「设置 → SSH 服务器」配置授权服务器，再打开「Agent 演示」。命令结果会原样发送给所选模型服务。
+
+框架统一管理对话和运行权限。工具通过 `agentActions` 按需接入。详见 [Agent 接入指南](agent_doc/Agent接入指南.md) 和 [演示工具](tools/agent_demo/README.md)。仅运行原有工具时可省略 `agent` 依赖。启用 Agent 时请使用单个后端 worker。
 
 ## 用户数据
 

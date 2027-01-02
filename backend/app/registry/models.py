@@ -4,7 +4,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class ToolStatus(str, Enum):
@@ -58,7 +58,35 @@ class ToolDisplayMode(str, Enum):
     flexible = "flexible"
 
 
+class AgentCommand(BaseModel):
+    command: str = Field(min_length=1)
+    purpose: str = Field(min_length=1)
+    approval: bool
+
+
+class AgentAction(BaseModel):
+    id: str = Field(min_length=1)
+    ssh: bool = False
+    instructions: str = ""
+    conversationModes: list[Literal["new", "continue", "copy"]] = Field(
+        min_length=1, default_factory=lambda: ["new"]
+    )
+    retention: list[Literal["temporary", "persistent"]] = Field(
+        min_length=1, default_factory=lambda: ["temporary", "persistent"]
+    )
+    commands: list[AgentCommand] = Field(default_factory=list)
+    unregisteredCommandApproval: bool = True
+
+    @field_validator("commands")
+    @classmethod
+    def unique_commands(cls, commands: list[AgentCommand]) -> list[AgentCommand]:
+        if len({rule.command for rule in commands}) != len(commands):
+            raise ValueError("同一个 Agent 动作不能重复声明命令")
+        return commands
+
+
 class ToolManifest(BaseModel):
+    agentActions: list[AgentAction] = Field(default_factory=list)
     id: str
     name: str
     description: str
@@ -73,6 +101,13 @@ class ToolManifest(BaseModel):
     permissions: ToolPermissions = Field(default_factory=ToolPermissions)
     dependsOn: list[str] = Field(default_factory=list)
     displayMode: ToolDisplayMode = ToolDisplayMode.standard
+
+    @field_validator("agentActions")
+    @classmethod
+    def unique_actions(cls, actions: list[AgentAction]) -> list[AgentAction]:
+        if len({action.id for action in actions}) != len(actions):
+            raise ValueError("Agent 动作 ID 不能重复")
+        return actions
 
 
 class RegisteredTool(BaseModel):
